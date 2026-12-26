@@ -27,7 +27,9 @@
 #include "fe_emmc_tools.h"
 #include "fe_emummc_tools.h"
 #include "../config.h"
+#include <libs/fatfs/diskio.h>
 #include <libs/fatfs/ff.h>
+#include <storage/boot_storage.h>
 
 #define VERIF_STATUS_OK    0
 #define VERIF_STATUS_ERROR 1
@@ -368,8 +370,8 @@ static int _dump_emmc_part(emmc_tool_gui_t *gui, char *sd_path, int active_part,
 	u32 sd_sector_off = 0;
 
 	FIL partialIdxFp;
-	char partialIdxFilename[12];
-	strcpy(partialIdxFilename, "partial.idx");
+	char partialIdxFilename[16];
+	strcpy(partialIdxFilename, "sd:partial.idx");
 
 	if (gui->raw_emummc)
 	{
@@ -793,7 +795,7 @@ void dump_emmc_selected(emmcPartType_t dumpType, emmc_tool_gui_t *gui)
 	}
 
 	// Get SD Card free space for Partial Backup.
-	f_getfree("", &sd_fs.free_clst, NULL);
+	f_getfree("sd:", &sd_fs.free_clst, NULL);
 
 	if (emmc_initialize(false))
 	{
@@ -1389,6 +1391,7 @@ multipart_not_allowed:
 	{
 		char sdPath[OUT_FILENAME_SZ];
 		// Create Restore folders, if they do not exist.
+		boot_storage_mount();
 		f_mkdir("emuMMC");
 		s_printf(sdPath, "emuMMC/RAW%d", part_idx);
 		f_mkdir(sdPath);
@@ -1399,7 +1402,7 @@ multipart_not_allowed:
 		f_close(&fp_raw);
 
 		s_printf(sdPath, "emuMMC/RAW%d", part_idx);
-		save_emummc_cfg(part_idx, sector_start, sdPath);
+		save_emummc_cfg(part_idx, sector_start, sdPath, DRIVE_SD);
 	}
 
 	return 0;
@@ -1433,6 +1436,13 @@ void restore_emmc_selected(emmcPartType_t restoreType, emmc_tool_gui_t *gui)
 			"\n\nThe mode you selected will only restore\nthe partitions that it can find.\n"
 			"If it is not found, it will be skipped\nand continue with the next.");
 	}
+
+	// hekate itself can be on eMMC.
+	const u8 boot_drive = boot_storage_get_drive();
+	if (!gui->raw_emummc &&
+		(((restoreType & PART_BOOT) && (boot_drive == DRIVE_BOOT1 || boot_drive == DRIVE_BOOT1_1MB)) ||
+		 ((restoreType & PART_RAW)  && boot_drive == DRIVE_EMMC)))
+		strcat(txt_buf, "\n\n#FF8000 This also overwrites the boot drive of hekate!#");
 
 	u32 orig_msg_len = strlen(txt_buf);
 
@@ -1617,5 +1627,6 @@ void restore_emmc_selected(emmcPartType_t restoreType, emmc_tool_gui_t *gui)
 out:
 	free(txt_buf);
 	free(gui->base_path);
+	boot_storage_unmount();
 	sd_unmount();
 }

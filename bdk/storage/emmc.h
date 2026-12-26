@@ -65,6 +65,18 @@ int  emmc_init_retry(bool power_cycle);
 int  emmc_initialize(bool power_cycle);
 int  emmc_set_partition(u32 partition);
 void emmc_end();
+void emmc_set_keep_on(bool enable); // Makes emmc_end() do nothing. Used while the boot storage is mounted on it.
+bool emmc_get_initialized();
+
+// FAT partition on the user partition.
+int  emmc_mount();
+void emmc_unmount();
+bool emmc_get_mounted();
+FATFS *emmc_get_fs();
+
+// These leave the selected partition as it was.
+int  emmc_hw_part_read(u32 partition, u32 sector, u32 num_sectors, void *buf);
+int  emmc_hw_part_write(u32 partition, u32 sector, u32 num_sectors, void *buf);
 
 void emmc_gpt_parse(link_t *gpt);
 void emmc_gpt_free(link_t *gpt);

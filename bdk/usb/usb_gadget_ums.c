@@ -26,6 +26,7 @@
 #include <soc/hw_init.h>
 #include <soc/timer.h>
 #include <soc/t210.h>
+#include <storage/boot_storage.h>
 #include <storage/sd.h>
 #include <storage/sdmmc.h>
 #include <storage/sdmmc_driver.h>
@@ -164,6 +165,7 @@ typedef struct _logical_unit_t
 {
 	sdmmc_t *sdmmc;
 	sdmmc_storage_t *storage;
+	file_storage_t *files;
 
 	u32 num_sectors;
 	u32 offset;
@@ -438,6 +440,35 @@ static void _reset_buffer(bulk_ctxt_t *bulk_ctxt, u32 ep)
  *  --.- --/-,  23.8 MB/s,  27.2 MB/s, 25.8 MB/s, 17.5 MB/s - SCSI  64KB, Concurrency.
  */
 
+static const char *_lun_get_file_name(logical_unit_t *lun)
+{
+	switch (lun->partition)
+	{
+	case EMMC_BOOT0 + 1:
+		return "BOOT0";
+	case EMMC_BOOT1 + 1:
+		return "BOOT1";
+	default:
+		return NULL; // The split files.
+	}
+}
+
+static int _lun_read(logical_unit_t *lun, u32 lba_offset, u32 num_sectors, void *buf)
+{
+	if (lun->files)
+		return file_storage_read(lun->files, _lun_get_file_name(lun), lun->offset + lba_offset, num_sectors, buf);
+
+	return sdmmc_storage_read(lun->storage, lun->offset + lba_offset, num_sectors, buf);
+}
+
+static int _lun_write(logical_unit_t *lun, u32 lba_offset, u32 num_sectors, void *buf)
+{
+	if (lun->files)
+		return file_storage_write(lun->files, _lun_get_file_name(lun), lun->offset + lba_offset, num_sectors, buf);
+
+	return sdmmc_storage_write(lun->storage, lun->offset + lba_offset, num_sectors, buf);
+}
+
 static int _scsi_read(usbd_gadget_ums_t *ums, bulk_ctxt_t *bulk_ctxt)
 {
 	u32 lba_offset;
@@ -495,7 +526,7 @@ static int _scsi_read(usbd_gadget_ums_t *ums, bulk_ctxt_t *bulk_ctxt)
 		}
 
 		// Do the SDMMC read.
-		if (sdmmc_storage_read(ums->lun.storage, ums->lun.offset + lba_offset, amount, sdmmc_buf))
+		if (_lun_read(&ums->lun, lba_offset, amount, sdmmc_buf))
 			amount = 0;
 
 		// Wait for the async USB transfer to finish.
@@ -650,8 +681,7 @@ static int _scsi_write(usbd_gadget_ums_t *ums, bulk_ctxt_t *bulk_ctxt)
 				goto empty_write;
 
 			// Perform the write.
-			if (sdmmc_storage_write(ums->lun.storage, ums->lun.offset + lba_offset,
-				amount >> UMS_DISK_LBA_SHIFT, (u8 *)bulk_ctxt->bulk_out_buf))
+			if (_lun_write(&ums->lun, lba_offset, amount >> UMS_DISK_LBA_SHIFT, (u8 *)bulk_ctxt->bulk_out_buf))
 				amount = 0;
 
 DPRINTF("file write %X @ %X\n", amount, lba_offset);
@@ -722,7 +752,7 @@ static int _scsi_verify(usbd_gadget_ums_t *ums, bulk_ctxt_t *bulk_ctxt)
 			break;
 		}
 
-		if (sdmmc_storage_read(ums->lun.storage, ums->lun.offset + lba_offset, amount, bulk_ctxt->bulk_in_buf))
+		if (_lun_read(&ums->lun, lba_offset, amount, bulk_ctxt->bulk_in_buf))
 			amount = 0;
 
 DPRINTF("File read %X @ %X\n", amount, lba_offset);
@@ -757,7 +787,7 @@ static int _scsi_inquiry(usbd_gadget_ums_t *ums, bulk_ctxt_t *bulk_ctxt)
 
 		buf += 4;
 		s_printf((char *)buf, "%04X%s",
-			ums->lun.storage->cid.serial, ums->lun.type == MMC_SD ? " SD " : " eMMC ");
+			ums->lun.files ? 0 : ums->lun.storage->cid.serial, ums->lun.type == MMC_SD ? " SD " : " eMMC ");
 
 		switch (ums->lun.partition)
 		{
@@ -1847,6 +1877,7 @@ int usb_device_gadget_ums(usb_ctxt_t *usbs)
 	ums.lun.partition   = usbs->partition;
 	ums.lun.num_sectors = usbs->sectors;
 	ums.lun.offset      = usbs->offset;
+	ums.lun.files       = usbs->files;
 	ums.lun.removable = 1; // Always removable to force OSes to use prevent media removal.
 	ums.lun.unit_attention_data = SS_RESET_OCCURRED;
 
@@ -1857,30 +1888,34 @@ int usb_device_gadget_ums(usb_ctxt_t *usbs)
 
 	ums.set_text(ums.label, "#C7EA46 Status:# Mounting disk");
 
-	// Initialize sdmmc.
-	if (usbs->type == MMC_SD)
+	// Initialize sdmmc. If files are used, their filesystem must stay mounted.
+	if (!usbs->files)
+		boot_storage_end();
+
+	if (!usbs->files && usbs->type == MMC_SD)
 	{
+		// It doesn't need to have a FAT partition.
 		sd_end();
-		if (sd_mount())
+		if (sd_initialize(false))
 		{
 			ums.set_text(ums.label, "#FFDD00 Failed to init SD!#");
 			res = 1;
 			goto init_fail;
 		}
-		sd_unmount();
 
 		ums.lun.sdmmc   = &sd_sdmmc;
 		ums.lun.storage = &sd_storage;
 	}
-	else
+	else if (!usbs->files)
 	{
+		emmc_end();
 		if (emmc_initialize(false))
 		{
 			ums.set_text(ums.label, "#FFDD00 Failed to init eMMC!#");
 			res = 1;
 			goto init_fail;
 		}
-		emmc_set_partition(ums.lun.partition - 1);
+		emmc_set_partition(usbs->emu_gpp ? EMMC_GPP : ums.lun.partition - 1);
 
 		ums.lun.sdmmc   = &emmc_sdmmc;
 		ums.lun.storage = &emmc_storage;
@@ -1902,7 +1937,9 @@ int usb_device_gadget_ums(usb_ctxt_t *usbs)
 	// If partition sectors are not set get them from hardware.
 	if (!ums.lun.num_sectors)
 	{
-		if (usbs->type == MMC_EMMC && (ums.lun.partition - 1)) // eMMC BOOT0/1.
+		if (usbs->files)
+			ums.lun.num_sectors = file_storage_get_size(usbs->files);
+		else if (usbs->type == MMC_EMMC && (ums.lun.partition - 1)) // eMMC BOOT0/1.
 			ums.lun.num_sectors = emmc_storage.ext_csd.boot_mult << 8;
 		else
 			ums.lun.num_sectors = ums.lun.storage->sec_cnt;   // eMMC GPP or SD.
@@ -1960,7 +1997,7 @@ usb_enum_error:
 	res = 1;
 
 exit:
-	if (ums.lun.type == MMC_EMMC)
+	if (ums.lun.type == MMC_EMMC && !ums.lun.files)
 		emmc_end();
 
 init_fail:

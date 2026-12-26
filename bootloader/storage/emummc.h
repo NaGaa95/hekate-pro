@@ -34,14 +34,13 @@ typedef enum {
 
 typedef struct _emummc_cfg_t
 {
-	int   enabled;
+	int   enabled; // 0: Off, 1/2/3: SD card (partition number), 4: eMMC.
 	u64   sector;
 	u32   id;
 	char *path;
 	char *nintendo_path;
 	// Internal.
 	char *emummc_file_based_path;
-	u32 file_based_part_size;
 	u32 active_part;
 	int fs_ver;
 } emummc_cfg_t;
@@ -52,6 +51,7 @@ void emummc_load_cfg();
 bool emummc_set_path(char *path);
 int  emummc_storage_init_mmc();
 int  emummc_storage_end();
+void emummc_storage_close_files();
 int  emummc_storage_read(u32 sector, u32 num_sectors, void *buf);
 int  emummc_storage_write(u32 sector, u32 num_sectors, void *buf);
 int  emummc_storage_set_mmc_partition(u32 partition);

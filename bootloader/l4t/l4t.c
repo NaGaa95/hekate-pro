@@ -24,6 +24,7 @@
 #include "../hos/pkg1.h"
 #include "l4t.h"
 #include "l4t_config.inl"
+#include <storage/boot_storage.h>
 
 /*
  * API Revision info
@@ -962,7 +963,17 @@ void launch_l4t(const ini_sec_t *ini_sec, int entry_idx, int is_list, bool t210b
 	}
 
 	// Load BL31 (ATF/TrustZone fw).
-	if (!_l4t_sd_load(BL31_FW))
+	int loaded = _l4t_sd_load(BL31_FW);
+	if (!loaded && boot_storage_get_fs() != &sd_fs && !sd_mount())
+	{
+		// hekate isn't on the SD card, but Linux can be.
+		strcpy(sd_path, "sd:");
+		strcat(sd_path, ctxt->path);
+		sd_path_len = strlen(sd_path);
+		loaded = _l4t_sd_load(BL31_FW);
+	}
+
+	if (!loaded)
 	{
 		_l4t_crit_error("BL31 missing", false);
 		return;
@@ -1025,7 +1036,9 @@ void launch_l4t(const ini_sec_t *ini_sec, int entry_idx, int is_list, bool t210b
 		return;
 
 	// Done loading bootloaders/firmware.
+	boot_storage_end();
 	sd_end();
+	emmc_end();
 
 	// We don't need AHB aperture open.
 	mc_disable_ahb_redirect();

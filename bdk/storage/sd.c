@@ -15,6 +15,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <string.h>
+
 #include <storage/sd.h>
 #include <storage/sdmmc.h>
 #include <storage/sdmmc_driver.h>
@@ -246,13 +248,23 @@ bool sd_is_gpt()
 	return sd_fs.part_type;
 }
 
+// The current drive is the boot storage, that's not always the SD card. It's only used if there's no SD card.
+static int _sd_file_open(FIL *fp, const char *path, u8 mode)
+{
+	char *sd_path = malloc(strlen(path) + 4);
+	strcpy(sd_path, strchr(path, ':') || !sd_mounted ? "" : "sd:");
+	strcat(sd_path, path);
+
+	int res = f_open(fp, sd_path, mode);
+	free(sd_path);
+
+	return res;
+}
+
 void *sd_file_read(const char *path, u32 *fsize)
 {
 	FIL fp;
-	if (!sd_get_card_mounted())
-		return NULL;
-
-	if (f_open(&fp, path, FA_READ) != FR_OK)
+	if (_sd_file_open(&fp, path, FA_READ) != FR_OK)
 		return NULL;
 
 	u32 size = f_size(&fp);
@@ -278,10 +290,7 @@ int sd_save_to_file(const void *buf, u32 size, const char *filename)
 {
 	FIL fp;
 	u32 res = 0;
-	if (!sd_get_card_mounted())
-		return FR_DISK_ERR;
-
-	res = f_open(&fp, filename, FA_CREATE_ALWAYS | FA_WRITE);
+	res = _sd_file_open(&fp, filename, FA_CREATE_ALWAYS | FA_WRITE);
 	if (res)
 	{
 		EPRINTFARGS("Error (%d) creating file\n%s.\n", res, filename);

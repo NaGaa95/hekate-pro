@@ -22,7 +22,7 @@
 
 typedef struct _emummc_cfg_t
 {
-	int  enabled;
+	int  enabled; // 0: Off, 1/2/3: SD card (partition number), 4: eMMC.
 	u32  sector;
 	u16  id;
 	char *path;
@@ -30,9 +30,9 @@ typedef struct _emummc_cfg_t
 } emummc_cfg_t;
 
 void load_emummc_cfg(emummc_cfg_t *emu_info);
-void save_emummc_cfg(u32 part_idx, u32 sector_start, const char *path);
-void dump_emummc_file(emmc_tool_gui_t *gui);
-void dump_emummc_raw(emmc_tool_gui_t *gui, int part_idx, u32 sector_start, u32 resized_count);
+void save_emummc_cfg(u32 part_idx, u32 sector_start, const char *path, u8 drive);
+void dump_emummc_file(emmc_tool_gui_t *gui, u32 resized_count, u8 drive);
+void dump_emummc_raw(emmc_tool_gui_t *gui, int part_idx, u32 sector_start, u32 resized_count, u8 drive);
 void update_emummc_base_folder(char *outFilename, u32 sdPathLen, u32 currPartIdx);
 
 int  emummc_raw_derive_bis_keys();

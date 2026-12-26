@@ -23,6 +23,7 @@
 #include "../config.h"
 #include <libs/lvgl/lv_themes/lv_theme_hekate.h>
 #include <libs/lvgl/lvgl.h>
+#include <storage/boot_storage.h>
 
 #define CLOCK_MIN_YEAR 2025
 #define CLOCK_MAX_YEAR (CLOCK_MIN_YEAR + 10)
@@ -224,7 +225,7 @@ static void _create_autoboot_window()
 	lv_obj_set_size(list_main, LV_HOR_RES * 4 / 10, LV_VER_RES * 4 / 7);
 	lv_list_set_single_mode(list_main, true);
 
-	sd_mount();
+	boot_storage_mount();
 
 	// Parse hekate main configuration.
 	LIST_INIT(ini_sections);
@@ -285,7 +286,7 @@ static void _create_autoboot_window()
 		ini_free(&ini_list_sections);
 	}
 
-	sd_unmount();
+	boot_storage_unmount();
 }
 
 static lv_res_t _autoboot_hide_delay_action(lv_obj_t *btn)
@@ -1164,6 +1165,9 @@ static lv_res_t _joycon_info_dump_action(lv_obj_t * btn)
 	if (!nx_hoag && !jc_pad)
 		error = 255;
 
+	// Generating the keys can need a file of the boot storage.
+	boot_storage_mount();
+
 	// Try 2 times to get factory calibration data.
 	for (u32 i = 0; i < 2; i++)
 	{
@@ -1172,6 +1176,8 @@ static lv_res_t _joycon_info_dump_action(lv_obj_t * btn)
 		if (!cal_error)
 			break;
 	}
+
+	boot_storage_unmount();
 
 	if (cal_error && nx_hoag)
 		error = cal_error;
@@ -1198,7 +1204,7 @@ save_data:
 	{
 		nx_emmc_cal0_t *cal0 = (nx_emmc_cal0_t *)cal0_buf;
 
-		f_mkdir("switchroot");
+		f_mkdir("sd:switchroot");
 
 		if (!nx_hoag)
 		{
@@ -1224,7 +1230,7 @@ save_data:
 			}
 
 			if (!error)
-				error = f_open(&fp, "switchroot/joycon_mac.ini", FA_WRITE | FA_CREATE_ALWAYS) ? 4 : 0;
+				error = f_open(&fp, "sd:switchroot/joycon_mac.ini", FA_WRITE | FA_CREATE_ALWAYS) ? 4 : 0;
 			if (!error)
 			{
 				f_puts(data, &fp);
@@ -1258,7 +1264,7 @@ save_data:
 					cal0->gyro_scale[0],  cal0->gyro_scale[1],  cal0->gyro_scale[2],
 					cal0->bd_mac[0], cal0->bd_mac[1], cal0->bd_mac[2], cal0->bd_mac[3], cal0->bd_mac[4], cal0->bd_mac[5]);
 
-				error = f_open(&fp, "switchroot/switch.cal", FA_WRITE | FA_CREATE_ALWAYS) ? 4 : 0;
+				error = f_open(&fp, "sd:switchroot/switch.cal", FA_WRITE | FA_CREATE_ALWAYS) ? 4 : 0;
 				if (!error)
 				{
 					f_puts(data, &fp);
@@ -1320,7 +1326,7 @@ save_data:
 				cal0->gyro_scale[0],  cal0->gyro_scale[1],  cal0->gyro_scale[2],
 				cal0->bd_mac[0], cal0->bd_mac[1], cal0->bd_mac[2], cal0->bd_mac[3], cal0->bd_mac[4], cal0->bd_mac[5]);
 			if (!error)
-				error = f_open(&fp, "switchroot/switch.cal", FA_WRITE | FA_CREATE_ALWAYS) ? 4 : 0;
+				error = f_open(&fp, "sd:switchroot/switch.cal", FA_WRITE | FA_CREATE_ALWAYS) ? 4 : 0;
 			if (!error)
 			{
 				f_puts(data, &fp);

@@ -474,6 +474,10 @@ static const char* const VolumeStr[FF_VOLUMES] = {FF_VOLUME_STRS};	/* Pre-define
 #endif
 #endif
 
+#if FF_SIMPLE_GPT
+static const BYTE GUID_MS_Basic[16] = {0xA2,0xA0,0xD0,0xEB,0xE5,0xB9,0x33,0x44,0x87,0xC0,0x68,0xB6,0xB7,0x26,0x99,0xC7};
+#endif
+
 
 /*--------------------------------*/
 /* LFN/Directory working buffer   */
@@ -3320,15 +3324,22 @@ static FRESULT find_volume (	/* FR_OK(0): successful, !=0: an error occurred */
 	}
 #if FF_SIMPLE_GPT
 	if (fmt >= 2) {
-		/* If GPT Check the first partition */
+		/* If GPT Check all basic data partitions until a FAT one is found */
 		gpt_header_t *gpt_header = (gpt_header_t *)fs->win;
 		if (move_window(fs, 1) != FR_OK) return FR_DISK_ERR;
 		if (!mem_cmp(&gpt_header->signature, "EFI PART", 8)) {
-			if (move_window(fs, gpt_header->part_ent_lba) != FR_OK) return FR_DISK_ERR;
-			gpt_entry_t *gpt_entry = (gpt_entry_t *)fs->win;
+			/* The window gets reused, so keep these */
+			const DWORD ent_lba = gpt_header->part_ent_lba;
+			const UINT  ent_num = gpt_header->num_part_ents > 128 ? 128 : gpt_header->num_part_ents;
 			fs->part_type = 1;
-			bsect = gpt_entry->lba_start;
-			fmt = bsect ? check_fs(fs, bsect) : 3;	/* Check the partition */
+			for (i = 0; i < ent_num && fmt >= 2; i++) {
+				if (move_window(fs, ent_lba + i / (SS(fs) / sizeof(gpt_entry_t))) != FR_OK) return FR_DISK_ERR;
+				gpt_entry_t *gpt_entry = (gpt_entry_t *)fs->win + i % (SS(fs) / sizeof(gpt_entry_t));
+				if (mem_cmp(gpt_entry->type_guid, GUID_MS_Basic, 16)) continue;
+				bsect = gpt_entry->lba_start;
+				fmt = bsect ? check_fs(fs, bsect) : 3;	/* Check the partition */
+			}
+			if (fmt == 4) return FR_DISK_ERR;
 		}
 	}
 #endif

@@ -17,8 +17,8 @@
 #ifndef _GUI_EMUMMC_TOOLS_H_
 #define _GUI_EMUMMC_TOOLS_H_
 
-#include <libs/lvgl/lvgl.h>
+#include "gui_emu_tools.h"
 
-lv_res_t create_win_emummc_tools(lv_obj_t *btn);
+extern const emu_type_t emummc_type;
 
 #endif

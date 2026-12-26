@@ -22,8 +22,11 @@
 #include "emummc.h"
 #include "../config.h"
 #include <libs/fatfs/ff.h>
+#include <storage/file_based_storage.h>
 
 emummc_cfg_t emu_cfg = { 0 };
+
+static file_storage_t *emummc_files = NULL;
 
 void emummc_load_cfg()
 {
@@ -31,7 +34,6 @@ void emummc_load_cfg()
 	emu_cfg.path = NULL;
 	emu_cfg.sector = 0;
 	emu_cfg.id = 0;
-	emu_cfg.file_based_part_size = 0;
 	emu_cfg.active_part = 0;
 	emu_cfg.fs_ver = 0;
 	if (!emu_cfg.nintendo_path)
@@ -57,7 +59,7 @@ void emummc_load_cfg()
 					if (!strcmp("enabled",            kv->key))
 						emu_cfg.enabled = atoi(kv->val);
 					else if (!strcmp("sector",        kv->key))
-						emu_cfg.sector  = strtol(kv->val, NULL, 16);
+						emu_cfg.sector  = (u32)strtol(kv->val, NULL, 16);
 					else if (!strcmp("id",            kv->key))
 						emu_cfg.id      = strtol(kv->val, NULL, 16);
 					else if (!strcmp("path",          kv->key))
@@ -71,38 +73,49 @@ void emummc_load_cfg()
 	}
 }
 
-bool emummc_set_path(char *path)
+static bool _emummc_find_raw(const char *path, const char *name)
 {
 	FIL fp;
-	bool found = false;
 
 	strcpy(emu_cfg.emummc_file_based_path, path);
-	strcat(emu_cfg.emummc_file_based_path, "/raw_based");
+	strcat(emu_cfg.emummc_file_based_path, name);
 
-	if (!f_open(&fp, emu_cfg.emummc_file_based_path, FA_READ))
-	{
-		if (!f_read(&fp, &emu_cfg.sector, 4, NULL))
-			if (emu_cfg.sector)
-				found = true;
-	}
+	if (f_open(&fp, emu_cfg.emummc_file_based_path, FA_READ))
+		return false;
+
+	int res = f_read(&fp, &emu_cfg.sector, 4, NULL);
+	f_close(&fp);
+
+	return !res && emu_cfg.sector;
+}
+
+static bool _emummc_find_files(char *path, const char *name)
+{
+	strcpy(emu_cfg.emummc_file_based_path, path);
+	strcat(emu_cfg.emummc_file_based_path, name);
+
+	if (f_stat(emu_cfg.emummc_file_based_path, NULL))
+		return false;
+
+	emu_cfg.sector = 0;
+	emu_cfg.path = path;
+
+	return true;
+}
+
+bool emummc_set_path(char *path)
+{
+	bool found = true;
+
+	if (_emummc_find_raw(path, "/raw_based") || _emummc_find_files(path, "/file_based"))
+		emu_cfg.enabled = 1;
+	else if (_emummc_find_raw(path, "/raw_emmc_based") || _emummc_find_files(path, "/file_emmc_based"))
+		emu_cfg.enabled = 4;
 	else
-	{
-		strcpy(emu_cfg.emummc_file_based_path, path);
-		strcat(emu_cfg.emummc_file_based_path, "/file_based");
-
-		if (!f_stat(emu_cfg.emummc_file_based_path, NULL))
-		{
-			emu_cfg.sector = 0;
-			emu_cfg.path = path;
-
-			found = true;
-		}
-	}
+		found = false;
 
 	if (found)
 	{
-		emu_cfg.enabled = 1;
-
 		// Get ID from path.
 		u32 id_from_path = 0;
 		u32 path_size = strlen(path);
@@ -133,7 +146,6 @@ static int emummc_raw_get_part_off(int part_idx)
 
 int emummc_storage_init_mmc()
 {
-	FILINFO fno;
 	emu_cfg.active_part = 0;
 
 	// Always init eMMC even when in emuMMC. eMMC is needed from the emuMMC driver anyway.
@@ -143,39 +155,42 @@ int emummc_storage_init_mmc()
 	if (!emu_cfg.enabled || h_cfg.emummc_force_disable)
 		return 0;
 
-	if (sd_mount())
-		goto out;
+	const bool is_emmc = emu_cfg.enabled == 4;
 
-	if (!emu_cfg.sector)
+	if (emu_cfg.sector)
+		return is_emmc ? 0 : sd_mount();
+
+	if (!emu_cfg.path || (is_emmc ? emmc_mount() : sd_mount()))
+		return 1;
+
+	strcpy(emu_cfg.emummc_file_based_path, is_emmc ? "emmc:" : "sd:");
+	strcat(emu_cfg.emummc_file_based_path, emu_cfg.path);
+	strcat(emu_cfg.emummc_file_based_path, "/eMMC");
+	f_chmod(emu_cfg.emummc_file_based_path, AM_ARC, AM_ARC);
+	strcat(emu_cfg.emummc_file_based_path, "/");
+
+	emummc_storage_close_files();
+	emummc_files = file_storage_init(emu_cfg.emummc_file_based_path);
+	if (!emummc_files)
 	{
-		strcpy(emu_cfg.emummc_file_based_path, emu_cfg.path);
-		strcat(emu_cfg.emummc_file_based_path, "/eMMC");
-
-		if (f_stat(emu_cfg.emummc_file_based_path, &fno))
-		{
-			EPRINTF("Failed to open eMMC folder.");
-			goto out;
-		}
-		f_chmod(emu_cfg.emummc_file_based_path, AM_ARC, AM_ARC);
-
-		strcat(emu_cfg.emummc_file_based_path, "/00");
-		if (f_stat(emu_cfg.emummc_file_based_path, &fno))
-		{
-			EPRINTF("Failed to open emuMMC rawnand.");
-			goto out;
-		}
-		emu_cfg.file_based_part_size = fno.fsize >> 9;
+		EPRINTF("Failed to open emuMMC rawnand.");
+		return 1;
 	}
 
 	return 0;
+}
 
-out:
-	return 1;
+void emummc_storage_close_files()
+{
+	file_storage_end(emummc_files);
+	emummc_files = NULL;
 }
 
 int emummc_storage_end()
 {
-	if (!emu_cfg.enabled || h_cfg.emummc_force_disable)
+	emummc_storage_close_files();
+
+	if (!emu_cfg.enabled || h_cfg.emummc_force_disable || emu_cfg.enabled == 4)
 		emmc_end();
 	else
 		sd_end();
@@ -183,115 +198,52 @@ int emummc_storage_end()
 	return 0;
 }
 
+static int _emummc_storage_rw(u32 sector, u32 num_sectors, void *buf, bool is_write)
+{
+	static const char *const file_names[] = { NULL, "BOOT0", "BOOT1" };
+
+	if (!emu_cfg.enabled || h_cfg.emummc_force_disable)
+	{
+		// The boot storage can be on another partition.
+		return is_write ? emmc_hw_part_write(emu_cfg.active_part, sector, num_sectors, buf) :
+						  emmc_hw_part_read(emu_cfg.active_part, sector, num_sectors, buf);
+	}
+
+	if (!emu_cfg.sector)
+	{
+		const char *name = file_names[emu_cfg.active_part];
+		int res = is_write ? file_storage_write(emummc_files, name, sector, num_sectors, buf) :
+							 file_storage_read(emummc_files, name, sector, num_sectors, buf);
+		if (res)
+			EPRINTFARGS("Failed to %s emuMMC image.", is_write ? "write" : "read");
+
+		return res;
+	}
+
+	sector += emu_cfg.sector;
+	sector += emummc_raw_get_part_off(emu_cfg.active_part) * 0x2000;
+
+	if (emu_cfg.enabled == 4)
+		return is_write ? emmc_hw_part_write(EMMC_GPP, sector, num_sectors, buf) :
+						  emmc_hw_part_read(EMMC_GPP, sector, num_sectors, buf);
+
+	return is_write ? sdmmc_storage_write(&sd_storage, sector, num_sectors, buf) :
+					  sdmmc_storage_read(&sd_storage, sector, num_sectors, buf);
+}
+
 int emummc_storage_read(u32 sector, u32 num_sectors, void *buf)
 {
-	FIL fp;
-	if (!emu_cfg.enabled || h_cfg.emummc_force_disable)
-		return sdmmc_storage_read(&emmc_storage, sector, num_sectors, buf);
-	else if (emu_cfg.sector)
-	{
-		sector += emu_cfg.sector;
-		sector += emummc_raw_get_part_off(emu_cfg.active_part) * 0x2000;
-		return sdmmc_storage_read(&sd_storage, sector, num_sectors, buf);
-	}
-	else
-	{
-		if (!emu_cfg.active_part)
-		{
-			u32 file_part = sector / emu_cfg.file_based_part_size;
-			sector = sector % emu_cfg.file_based_part_size;
-			if (file_part >= 10)
-				itoa(file_part, emu_cfg.emummc_file_based_path + strlen(emu_cfg.emummc_file_based_path) - 2, 10);
-			else
-			{
-				emu_cfg.emummc_file_based_path[strlen(emu_cfg.emummc_file_based_path) - 2] = '0';
-				itoa(file_part, emu_cfg.emummc_file_based_path + strlen(emu_cfg.emummc_file_based_path) - 1, 10);
-			}
-		}
-		if (f_open(&fp, emu_cfg.emummc_file_based_path, FA_READ))
-		{
-			EPRINTF("Failed to open emuMMC image.");
-			return 1;
-		}
-		f_lseek(&fp, (u64)sector << 9);
-		if (f_read(&fp, buf, (u64)num_sectors << 9, NULL))
-		{
-			EPRINTF("Failed to read emuMMC image.");
-			f_close(&fp);
-			return 1;
-		}
-
-		f_close(&fp);
-		return 0;
-	}
+	return _emummc_storage_rw(sector, num_sectors, buf, false);
 }
 
 int emummc_storage_write(u32 sector, u32 num_sectors, void *buf)
 {
-	FIL fp;
-	if (!emu_cfg.enabled || h_cfg.emummc_force_disable)
-		return sdmmc_storage_write(&emmc_storage, sector, num_sectors, buf);
-	else if (emu_cfg.sector)
-	{
-		sector += emu_cfg.sector;
-		sector += emummc_raw_get_part_off(emu_cfg.active_part) * 0x2000;
-		return sdmmc_storage_write(&sd_storage, sector, num_sectors, buf);
-	}
-	else
-	{
-		if (!emu_cfg.active_part)
-		{
-			u32 file_part = sector / emu_cfg.file_based_part_size;
-			sector = sector % emu_cfg.file_based_part_size;
-			if (file_part >= 10)
-				itoa(file_part, emu_cfg.emummc_file_based_path + strlen(emu_cfg.emummc_file_based_path) - 2, 10);
-			else
-			{
-				emu_cfg.emummc_file_based_path[strlen(emu_cfg.emummc_file_based_path) - 2] = '0';
-				itoa(file_part, emu_cfg.emummc_file_based_path + strlen(emu_cfg.emummc_file_based_path) - 1, 10);
-			}
-		}
-
-		if (f_open(&fp, emu_cfg.emummc_file_based_path, FA_WRITE))
-			return 1;
-
-		f_lseek(&fp, (u64)sector << 9);
-		if (f_write(&fp, buf, (u64)num_sectors << 9, NULL))
-		{
-			f_close(&fp);
-			return 1;
-		}
-
-		f_close(&fp);
-		return 0;
-	}
+	return _emummc_storage_rw(sector, num_sectors, buf, true);
 }
 
 int emummc_storage_set_mmc_partition(u32 partition)
 {
 	emu_cfg.active_part = partition;
-	emmc_set_partition(partition);
 
-	if (!emu_cfg.enabled || h_cfg.emummc_force_disable || emu_cfg.sector)
-		return 0;
-	else
-	{
-		strcpy(emu_cfg.emummc_file_based_path, emu_cfg.path);
-		strcat(emu_cfg.emummc_file_based_path, "/eMMC");
-
-		switch (partition)
-		{
-		case 0:
-			strcat(emu_cfg.emummc_file_based_path, "/00");
-			break;
-		case 1:
-			strcat(emu_cfg.emummc_file_based_path, "/BOOT0");
-			break;
-		case 2:
-			strcat(emu_cfg.emummc_file_based_path, "/BOOT1");
-			break;
-		}
-
-		return 0;
-	}
+	return 0;
 }

@@ -15,6 +15,8 @@
 
 #include <libs/fatfs/diskio.h>	/* FatFs lower layer API */
 
+#include "../../storage/sfd.h"
+
 static u32 sd_rsvd_sectors = 0;
 static u32 ramdisk_sectors = 0;
 static u32 bis_sectors     = 0;
@@ -59,10 +61,16 @@ DRESULT disk_read (
 	case DRIVE_RAM:
 		return ram_disk_read(sector, count, (void *)buff);
 	case DRIVE_EMMC:
-		return sdmmc_storage_read(&emmc_storage, sector, count, (void *)buff);
+		return emmc_hw_part_read(EMMC_GPP, sector, count, (void *)buff);
 	case DRIVE_BIS:
 	case DRIVE_EMU:
 		return nx_emmc_bis_read(sector, count, (void *)buff);
+	case DRIVE_BOOT1:
+		return emmc_hw_part_read(EMMC_BOOT1, sector, count, (void *)buff);
+	case DRIVE_BOOT1_1MB:
+		return emmc_hw_part_read(EMMC_BOOT1, sector + SZ_1M / EMMC_BLOCKSIZE, count, (void *)buff);
+	case DRIVE_SFD:
+		return sfd_read(sector, count, (void *)buff);
 	}
 
 	return RES_ERROR;
@@ -85,12 +93,18 @@ DRESULT disk_write (
 	case DRIVE_RAM:
 		return ram_disk_write(sector, count, (void *)buff);
 	case DRIVE_EMMC:
-		return RES_WRPRT;
+		return emmc_hw_part_write(EMMC_GPP, sector, count, (void *)buff);
 	case DRIVE_BIS:
 	case DRIVE_EMU:
 		if (pdrv == DRIVE_BIS && !bis_write_allowed)
 			return RES_WRPRT;
 		return nx_emmc_bis_write(sector, count, (void *)buff);
+	case DRIVE_BOOT1:
+		return emmc_hw_part_write(EMMC_BOOT1, sector, count, (void *)buff);
+	case DRIVE_BOOT1_1MB:
+		return emmc_hw_part_write(EMMC_BOOT1, sector + SZ_1M / EMMC_BLOCKSIZE, count, (void *)buff);
+	case DRIVE_SFD:
+		return sfd_write(sector, count, (void *)buff);
 	}
 
 	return RES_ERROR;
@@ -153,6 +167,18 @@ DRESULT disk_ioctl (
 			break;
 		case GET_BLOCK_SIZE:
 			*buf = 16384; // Align to 8MB (With BOOT0/1 data will be at 16MB BU).
+			break;
+		}
+		break;
+
+	case DRIVE_SFD:
+		switch (cmd)
+		{
+		case GET_SECTOR_COUNT:
+			*buf = sfd_get_size();
+			break;
+		case GET_BLOCK_SIZE:
+			*buf = 32768; // Align to 16MB.
 			break;
 		}
 		break;

@@ -15,84 +15,101 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
 
 #include <bdk.h>
 
 #include "gui.h"
 #include "gui_tools.h"
+#include "gui_emusd_tools.h"
 #include "fe_emummc_tools.h"
+#include "fe_emusd_tools.h"
 #include "gui_tools_partition_manager.h"
 #include "../hos/hos.h"
+#include "../storage/sfd.h"
 #include <libs/fatfs/diskio.h>
 #include <libs/lvgl/lvgl.h>
-
-#define SECTORS_PER_GB   0x200000
+#include <storage/boot_storage.h>
+#include <storage/mbr_gpt.h>
 
 #define AU_ALIGN_SECTORS 0x8000 // 16MB.
 #define AU_ALIGN_BYTES   (AU_ALIGN_SECTORS * SD_BLOCKSIZE)
+#define AU_ALIGN_MB      16
 
-#define HOS_USER_SECTOR      0x53C000
-#define HOS_FAT_MIN_SIZE_MB  2048
-#define HOS_USER_MIN_SIZE_MB 1024
-
-#define EMU_SLIDER_MIN     0
-#define EMU_SLIDER_MAX     44 // 24 GB. Always an even number.
-#define EMU_SLIDER_1X_MAX  (EMU_SLIDER_MAX / 2)
-#define EMU_SLIDER_1X_FULL EMU_SLIDER_1X_MAX
-#define EMU_SLIDER_2X_MIN  (EMU_SLIDER_1X_MAX + 1)
-#define EMU_SLIDER_2X_FULL EMU_SLIDER_MAX
-#define EMU_SLIDER_OFFSET  3 // Min 4GB.
-#define EMU_RSVD_MB        (4 + 4 + 16 + 8) // BOOT0 + BOOT1 + 16MB offset + 8MB alignment.
-
-#define EMU_32GB_FULL      29856 // Actual: 29820 MB.
-#define EMU_64GB_FULL      59680 // Actual: 59640 MB.
-
-#define AND_SYS_SIZE_MB     6144 // 6 GB. Fits both Legacy (4912MB) and Dynamic (6144MB) partition schemes.
+#define HOS_PARTS_NUM    11   // From PRODINFO to USER.
+#define EMU_RSVD_MB      (4 + 4 + 16 + 8) // BOOT0 + BOOT1 + 16MB offset + 8MB alignment.
+#define EMU_SD_MBR_MB    1    // Partition table of an emuSD. HOS panics if it's smaller.
+#define AND_SYS_SIZE_MB  6144 // 6 GB. Fits both Legacy (4912MB) and Dynamic (6144MB) partition schemes.
+#define AND_LEGACY_MB    4912
+#define SNAP_SIZE_MB     3072 // Snap to a full size, if the slider is that close.
 
 extern volatile boot_cfg_t *b_cfg;
 extern volatile nyx_storage_t *nyx_str;
 
+enum
+{
+	PART_HOS,     // HOS on eMMC. Only USER can be resized.
+	PART_FAT,     // Gets all the space that is left.
+	PART_EMUMMC,
+	PART_EMUSD,
+	PART_L4T,
+	PART_ANDROID,
+	PART_FREE,    // Not a partition.
+
+	PART_TYPES,
+	PART_SLIDERS = PART_FREE
+};
+
+typedef struct _part_type_t
+{
+	const char *label;
+	u32  color;
+	u32  color_bg;
+	u32  color_knob;
+	u32  min_mb;     // The slider turns it off below the half of it. FAT and emuSD use the minimum FAT size.
+	u32  rsvd_mb;    // Needed in addition to the size that the user chooses.
+	bool can_double; // The second half of the slider creates two.
+} part_type_t;
+
+static const part_type_t part_types[PART_TYPES] = {
+	[PART_HOS]     = { "HOS (USER)",     0xFFD300, 0xB89900, 0xE6BF00, 4096, 0,               false },
+	[PART_FAT]     = { "HOS (FAT32)",    0x96FF00, 0x4A8000, 0x77CC00, 0,    0,               false },
+	[PART_EMUMMC]  = { "emuMMC (RAW)",   0xFF3C28, 0x940F00, 0xB31200, 4096, EMU_RSVD_MB,     true  },
+	[PART_EMUSD]   = { "emuSD (FAT32)",  0xFF00D6, 0x96007E, 0xC700A7, 0,    0,               true  },
+	[PART_L4T]     = { "Linux (EXT4)",   0x00DDFF, 0x006E80, 0x00B1CC, 8192, 0,               false },
+	[PART_ANDROID] = { "Android (USER)", 0xFF8000, 0x804000, 0xCC6600, 4096, AND_SYS_SIZE_MB, true  },
+	[PART_FREE]    = { "",               0xC9C9C9, 0xC9C9C9, 0xC9C9C9, 0,    0,               false }
+};
+
 typedef struct _partition_ctxt_t
 {
-	bool emmc;
+	u8 drive;
 	sdmmc_storage_t *storage;
 
-	u32 total_sct;
-	u32 alignment;
-	u32 emmc_size_mb;
-	int backup_possible;
+	// Sizes are in MB and include both, if there are two. For HOS it's the one of USER.
+	u32  size[PART_TYPES];
+	bool is_double[PART_TYPES];
 
-	s32 hos_min_size;
+	u32 end_mb;        // Partitions can't go over this.
+	u32 fat_min_mb;
+	u32 emummc_full_mb;
 
-	s32 hos_size;
-	u32 emu_size;
-	u32 l4t_size;
-	u32 and_size;
+	u32 user_start;    // In sectors. 0 if there's no HOS.
+	u32 user_sectors;
+	u32 user_mb;
 
-	bool emu_double;
-	bool emmc_is_64gb;
+	u32 fat_start;     // In sectors.
 
+	bool backup_possible;
+	bool skip_backup;  // There are no files.
 	bool and_dynamic;
 
 	mbr_t mbr_old;
 
-	lv_obj_t *bar_hos;
-	lv_obj_t *bar_emu;
-	lv_obj_t *bar_l4t;
-	lv_obj_t *bar_and;
-
-	lv_obj_t *sep_emu;
-	lv_obj_t *sep_l4t;
-	lv_obj_t *sep_and;
-
-	lv_obj_t *slider_bar_hos;
-
-	lv_obj_t *cont_lbl;
-
-	lv_obj_t *lbl_hos;
-	lv_obj_t *lbl_emu;
-	lv_obj_t *lbl_l4t;
-	lv_obj_t *lbl_and;
+	lv_obj_t *bar[PART_TYPES];
+	lv_obj_t *sep[PART_TYPES];
+	lv_obj_t *slider[PART_SLIDERS];
+	lv_obj_t *lbl[PART_SLIDERS];
 
 	lv_obj_t *partition_button;
 } partition_ctxt_t;
@@ -105,9 +122,31 @@ typedef struct _l4t_flasher_ctxt_t
 
 partition_ctxt_t part_info;
 l4t_flasher_ctxt_t l4t_flash_ctxt;
+static u32 android_slot = 1;
 
 lv_obj_t *btn_flash_l4t;
 lv_obj_t *btn_flash_android;
+
+static const char *_get_drive_path()
+{
+	return part_info.drive == DRIVE_SD ? "sd:" : "emmc:";
+}
+
+static void _action_ums()
+{
+	ums_mbox = NULL;
+
+	if (part_info.drive == DRIVE_SD)
+		action_ums_sd(NULL);
+	else
+		action_ums_emmc_gpp(NULL);
+
+	// It doesn't start if the battery is too low.
+	if (ums_mbox)
+		lv_obj_del(ums_mbox);
+}
+
+static lv_res_t create_window_partition_manager(u8 drive);
 
 static FRESULT _copy_file(const char *src, const char *dst, const char *path)
 {
@@ -125,27 +164,33 @@ static FRESULT _copy_file(const char *src, const char *dst, const char *path)
 
 	// Open file for writing.
 	f_chdrive(dst);
-	f_open(&fp_dst, path, FA_CREATE_ALWAYS | FA_WRITE);
+	res = f_open(&fp_dst, path, FA_CREATE_ALWAYS | FA_WRITE);
 	f_lseek(&fp_dst, f_size(&fp_src));
 	f_lseek(&fp_dst, 0);
 
-	while (file_bytes_left)
+	while (file_bytes_left && !res)
 	{
 		u32 chunk_size = MIN(file_bytes_left, SZ_4M); // 4MB chunks.
 		file_bytes_left -= chunk_size;
 
 		// Copy file to buffer.
-		f_read(&fp_src, (void *)SDXC_BUF_ALIGNED, chunk_size, NULL);
+		res = f_read(&fp_src, (void *)SDXC_BUF_ALIGNED, chunk_size, NULL);
 
 		// Write file to disk.
-		f_write(&fp_dst, (void *)SDXC_BUF_ALIGNED, chunk_size, NULL);
+		if (!res)
+			res = f_write(&fp_dst, (void *)SDXC_BUF_ALIGNED, chunk_size, NULL);
 	}
 
-	f_close(&fp_dst);
+	// Writing stops early without an error, if the drive is full.
+	if (!res && f_tell(&fp_dst) != f_size(&fp_src))
+		res = FR_DENIED;
+
+	if (f_close(&fp_dst) && !res)
+		res = FR_DISK_ERR;
 	f_chdrive(src);
 	f_close(&fp_src);
 
-	return FR_OK;
+	return res;
 }
 
 static int _stat_and_copy_files(const char *src, const char *dst, char *path, u32 *total_files, u32 *total_size, lv_obj_t **labels)
@@ -213,40 +258,51 @@ static int _stat_and_copy_files(const char *src, const char *dst, char *path, u3
 			// Create a copy to destination.
 			if (dst)
 			{
-				FIL fp_src;
+				FIL fp_src = { 0 };
 				FIL fp_dst;
 				u32 file_bytes_left = fno.fsize;
 
 				// Open file for writing.
 				f_chdrive(dst);
-				f_open(&fp_dst, path, FA_CREATE_ALWAYS | FA_WRITE);
+				res = f_open(&fp_dst, path, FA_CREATE_ALWAYS | FA_WRITE);
 				f_lseek(&fp_dst, fno.fsize);
 				f_lseek(&fp_dst, 0);
 
 				// Open file for reading.
 				f_chdrive(src);
-				f_open(&fp_src, path, FA_READ);
+				if (!res)
+					res = f_open(&fp_src, path, FA_READ);
 
-				while (file_bytes_left)
+				while (file_bytes_left && !res)
 				{
 					u32 chunk_size = MIN(file_bytes_left, SZ_4M); // 4MB chunks.
 					file_bytes_left -= chunk_size;
 
 					// Copy file to buffer.
-					f_read(&fp_src, (void *)SDXC_BUF_ALIGNED, chunk_size, NULL);
+					res = f_read(&fp_src, (void *)SDXC_BUF_ALIGNED, chunk_size, NULL);
 					manual_system_maintenance(true);
 
 					// Write file to disk.
-					f_write(&fp_dst, (void *)SDXC_BUF_ALIGNED, chunk_size, NULL);
+					if (!res)
+						res = f_write(&fp_dst, (void *)SDXC_BUF_ALIGNED, chunk_size, NULL);
 				}
 
+				// Writing stops early without an error, if the drive is full.
+				if (!res && f_tell(&fp_dst) != fno.fsize)
+					res = FR_DENIED;
+
 				// Finalize copied file.
-				f_close(&fp_dst);
+				if (f_close(&fp_dst) && !res)
+					res = FR_DISK_ERR;
 				f_chdrive(dst);
 				f_chmod(path, fno.fattrib, 0xFF);
 
 				f_chdrive(src);
 				f_close(&fp_src);
+
+				// Everything gets wiped after a backup, so all files are needed.
+				if (res != FR_OK)
+					break;
 			}
 
 			// If total is > 1.2GB exit.
@@ -290,419 +346,586 @@ out:
 	return res;
 }
 
-static void _create_gpt_partition(gpt_t *gpt, u8 *gpt_idx, u32 *curr_part_lba, u32 size_lba, const char *name, int name_size)
+/*
+ * Partition sizes. Everything is a multiple of 16MB, except for HOS.
+ */
+
+static u32 _get_hos_end_mb()
 {
-	static const u8 linux_part_guid[] = { 0xAF, 0x3D, 0xC6, 0x0F,  0x83, 0x84,  0x72, 0x47,  0x8E, 0x79,  0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4 };
+	const u32 user_size = part_info.size[PART_HOS];
 
-	// Reset partition.
-	memset(&gpt->entries[*gpt_idx], 0, sizeof(gpt_entry_t));
+	if (!user_size)
+		return AU_ALIGN_MB;
 
-	// Create GPT partition.
-	memcpy(gpt->entries[*gpt_idx].type_guid, linux_part_guid, 16);
+	const u32 user_end = part_info.user_start + (user_size == part_info.user_mb ? part_info.user_sectors : user_size << 11);
 
-	// Set randomly created GUID.
+	return ALIGN(user_end, AU_ALIGN_SECTORS) >> 11;
+}
+
+// Space that isn't used by anything but the FAT partition.
+static s32 _get_free_mb()
+{
+	s32 free_mb = part_info.end_mb - _get_hos_end_mb();
+
+	for (u32 i = PART_EMUMMC; i <= PART_ANDROID; i++)
+		free_mb -= part_info.size[i];
+
+	return free_mb;
+}
+
+static bool _set_size(u32 type, u32 size)
+{
+	const u32 old_size = part_info.size[type];
+	part_info.size[type] = size;
+
+	const s32 free_mb = _get_free_mb();
+	bool fits = free_mb >= (part_info.size[PART_FAT] ? (s32)part_info.fat_min_mb : 0);
+
+	// HOS can already go up to the end of eMMC. That's fine as long as it's the only one.
+	if (!fits && part_info.size[PART_HOS] == part_info.user_mb && !part_info.size[PART_FAT])
+		fits = free_mb == (s32)(part_info.end_mb - _get_hos_end_mb());
+
+	if (!fits)
+	{
+		part_info.size[type] = old_size;
+		return false;
+	}
+
+	if (part_info.size[PART_FAT])
+		part_info.size[PART_FAT] = free_mb;
+	part_info.size[PART_FREE] = part_info.size[PART_FAT] ? 0 : MAX(free_mb, 0);
+
+	return true;
+}
+
+static u32 _get_min_mb(u32 type)
+{
+	return part_types[type].min_mb ? part_types[type].min_mb : part_info.fat_min_mb;
+}
+
+static u32 _get_full_mb(u32 type)
+{
+	switch (type)
+	{
+	case PART_HOS:
+		return part_info.user_mb;
+	case PART_EMUMMC:
+		return part_info.emummc_full_mb;
+	default:
+		return 0;
+	}
+}
+
+// Changes a partition to the size that was chosen by the user, or to the closest one that is possible.
+static void _change_size(u32 type, u32 size, bool is_double)
+{
+	const u32 min_mb  = _get_min_mb(type);
+	const u32 full_mb = _get_full_mb(type);
+
+	if (size < min_mb / 2)
+	{
+		part_info.is_double[type] = false;
+		_set_size(type, 0);
+
+		return;
+	}
+
+	size = MAX(size, min_mb);
+	if (full_mb && size + SNAP_SIZE_MB >= full_mb && size <= full_mb + SNAP_SIZE_MB)
+		size = full_mb;
+
+	// The FAT partition always gets the maximum.
+	if (type == PART_FAT)
+	{
+		_set_size(type, size);
+
+		return;
+	}
+
+	while (size >= min_mb)
+	{
+		if (_set_size(type, (size + part_types[type].rsvd_mb) * (is_double ? 2 : 1)))
+		{
+			part_info.is_double[type] = is_double;
+
+			return;
+		}
+
+		// Try the next smaller one.
+		size = ALIGN_DOWN(size - 1, 1024);
+	}
+}
+
+// The size that the user sees.
+static u32 _get_user_size(u32 type)
+{
+	const u32 size = part_info.size[type] / (part_info.is_double[type] ? 2 : 1);
+
+	return size ? size - part_types[type].rsvd_mb : 0;
+}
+
+/*
+ * Layout bar.
+ */
+
+static void _update_layout_bar(const u32 *sizes, lv_obj_t **bars, lv_obj_t **seps, u32 height)
+{
+	const u32 width = lv_obj_get_width(lv_obj_get_parent(bars[0]));
+	u32 bar_width[PART_TYPES];
+	u32 total = 0;
+
+	for (u32 i = 0; i < PART_TYPES; i++)
+		total += sizes[i];
+
+	for (u32 i = 0; i < PART_TYPES; i++)
+	{
+		bar_width[i] = total ? (u64)width * sizes[i] / total : 0;
+		lv_obj_set_size(bars[i], bar_width[i], height);
+		if (i)
+			lv_obj_align(bars[i], bars[i - 1], LV_ALIGN_OUT_RIGHT_MID, 0, 0);
+	}
+
+	// The separators blend into the next bar.
+	bool has_next = false;
+	for (u32 i = PART_TYPES; i--;)
+	{
+		lv_obj_set_size(seps[i], bar_width[i] && has_next ? 8 : 0, height);
+		lv_obj_align(seps[i], bars[i], LV_ALIGN_OUT_RIGHT_MID, -4, 0);
+		has_next |= bar_width[i] > 7;
+	}
+}
+
+static void _create_layout_bar(lv_obj_t *parent, lv_obj_t *label, const u32 *sizes, lv_obj_t **bars, lv_obj_t **seps, u32 height)
+{
+	static lv_style_t bar_ind[PART_TYPES], sep_bg[PART_TYPES];
+
+	for (u32 i = 0; i < PART_TYPES; i++)
+	{
+		lv_style_copy(&bar_ind[i], lv_theme_get_current()->bar.indic);
+		bar_ind[i].body.main_color = LV_COLOR_HEX(part_types[i].color);
+		bar_ind[i].body.grad_color = bar_ind[i].body.main_color;
+
+		bars[i] = lv_bar_create(parent, NULL);
+		lv_bar_set_range(bars[i], 0, 1);
+		lv_bar_set_value(bars[i], 1);
+		lv_bar_set_style(bars[i], LV_BAR_STYLE_INDIC, &bar_ind[i]);
+		lv_obj_set_size(bars[i], 0, height);
+	}
+	lv_obj_align(bars[0], label, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 6);
+
+	// Must be created after all bars, to be in front of them.
+	for (u32 i = 0; i < PART_TYPES; i++)
+	{
+		lv_style_copy(&sep_bg[i], lv_theme_get_current()->cont);
+		sep_bg[i].body.main_color = LV_COLOR_HEX(part_types[i].color);
+		sep_bg[i].body.grad_color = sep_bg[i].body.main_color;
+		sep_bg[i].body.radius = 0;
+
+		seps[i] = lv_cont_create(parent, NULL);
+		lv_cont_set_fit(seps[i], false, false);
+		lv_obj_set_style(seps[i], &sep_bg[i]);
+	}
+
+	_update_layout_bar(sizes, bars, seps, height);
+}
+
+static void _update_layout()
+{
+	for (u32 i = 0; i < PART_SLIDERS; i++)
+	{
+		const u32  size      = _get_user_size(i);
+		const bool is_double = part_info.is_double[i];
+		char txt_buf[64];
+
+		s_printf(txt_buf, "%s#%06X %d %s#", is_double ? "#FFDD00 2x#" : "", part_types[i].color, size >> 10,
+			size && size == _get_full_mb(i) ? "FULL" : "GiB");
+		lv_label_set_text(part_info.lbl[i], txt_buf);
+
+		// The SD card always has a FAT partition, so that one is only a bar.
+		const u32 value = (size >> 10) + (is_double ? lv_slider_get_max_value(part_info.slider[i]) / 2 : 0);
+		if (i == PART_FAT && part_info.drive == DRIVE_SD)
+			lv_bar_set_value(part_info.slider[i], value);
+		else
+			lv_slider_set_value(part_info.slider[i], value);
+	}
+
+	u32 sizes[PART_TYPES];
+	memcpy(sizes, part_info.size, sizeof(sizes));
+	sizes[PART_HOS] = sizes[PART_HOS] ? _get_hos_end_mb() : 0;
+	_update_layout_bar(sizes, part_info.bar, part_info.sep, LV_DPI / 2);
+}
+
+static lv_res_t _action_slider(lv_obj_t *slider)
+{
+	u32 type = 0;
+	while (part_info.slider[type] != slider)
+		type++;
+
+	const int half = lv_slider_get_max_value(slider) / 2;
+	int value = lv_slider_get_value(slider);
+
+	const bool is_double = part_types[type].can_double && value > half;
+	if (is_double)
+		value -= half;
+
+	_change_size(type, value << 10, is_double);
+	_update_layout();
+
+	return LV_RES_OK;
+}
+
+/*
+ * Partition table.
+ */
+
+static const u8 basic_part_guid[]     = { 0xA2, 0xA0, 0xD0, 0xEB,  0xE5, 0xB9,  0x33, 0x44,  0x87, 0xC0,  0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7 };
+static const u8 linux_part_guid[]     = { 0xAF, 0x3D, 0xC6, 0x0F,  0x83, 0x84,  0x72, 0x47,  0x8E, 0x79,  0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4 };
+static const u8 emummc_part_guid[]    = { 0x00, 0x7E, 0xCA, 0x11,  0x00, 0x00,  0x00, 0x00,  0x00, 0x00,  'e', 'm', 'u', 'M', 'M', 'C' };
+static const u8 emusd_mbr_part_guid[] = { 0x00, 0x7E, 0xCA, 0x11,  0x00, 0x00,  0x00, 0x00,  'e', 'm', 'u', 'S', 'D', 'M', 'B', 'R' };
+
+typedef struct _gpt_builder_t
+{
+	gpt_t *gpt;
+	u32 idx;
+	u32 next_lba;
+	int res;
+} gpt_builder_t;
+
+static bool _has_hos(const gpt_t *gpt)
+{
+	return gpt->header.num_part_ents >= HOS_PARTS_NUM && gpt_find_part(gpt, "PRODINFO", -1) == 0 && gpt_find_part(gpt, "USER", -1) == HOS_PARTS_NUM - 1;
+}
+
+static gpt_entry_t *_create_gpt_partition(gpt_builder_t *builder, const char *name, u32 copy_num, const u8 *type_guid, u32 size_lba)
+{
+	gpt_entry_t *entry = &builder->gpt->entries[builder->idx++];
+
+	// The names of the 2nd set of partitions end with 2.
+	char part_name[37];
+	s_printf(part_name, copy_num ? "%s2" : "%s", name);
+	gpt_set_name(entry, part_name);
+
+	// Set type and randomly created GUID.
 	u8 random_number[SE_RNG_BLOCK_SIZE];
 	se_rng_pseudo(random_number, SE_RNG_BLOCK_SIZE);
-	memcpy(gpt->entries[*gpt_idx].part_guid, random_number, SE_RNG_BLOCK_SIZE);
+	memcpy(entry->type_guid, type_guid, 16);
+	memcpy(entry->part_guid, random_number, 16);
 
-	// Set partition start and end.
-	gpt->entries[*gpt_idx].lba_start = *curr_part_lba;
-	gpt->entries[*gpt_idx].lba_end = *curr_part_lba + size_lba - 1;
+	// Clear non-standard Windows MBR attributes. bit4: Read only, bit5: Shadow copy, bit6: Hidden, bit7: No drive letter.
+	if (type_guid == basic_part_guid)
+		entry->part_guid[7] = 0;
 
-	// Set name.
-	u16 name_utf16[36] = {0};
-	u32 name_lenth = strlen(name);
-	for (u32 i = 0; i < name_lenth; i++)
-		name_utf16[i] = name[i];
-	memcpy(gpt->entries[*gpt_idx].name, name_utf16, name_lenth * sizeof(u16));
+	entry->lba_start = builder->next_lba;
+	entry->lba_end   = builder->next_lba + size_lba - 1;
+	builder->next_lba += size_lba;
 
-	// Wipe the first 1MB to sanitize it as raw-empty partition.
-	sdmmc_storage_write(part_info.storage, *curr_part_lba, 0x800, (void *)SDMMC_ALT_DMA_BUFFER);
-
-	// Prepare for next.
-	(*curr_part_lba) += size_lba;
-	(*gpt_idx)++;
+	return entry;
 }
 
-static void _sd_prepare_and_flash_mbr_gpt()
+static void _create_android_partitions(gpt_builder_t *builder, u32 copy_num, u32 size_lba)
 {
-	mbr_t mbr;
-	u8 random_number[SE_RNG_BLOCK_SIZE];
+	static const struct
+	{
+		const char *name;
+		u32 size;
+	} parts_dynamic[] = {
+		{ "boot",      0x20000 }, // Android Linux Kernel partition. 64MB.
+		{ "recovery",  0x20000 }, // Android Recovery partition. 64MB.
+		{ "dtb",         0x800 }, // Android Device Tree Reference partition. 1MB.
+		{ "misc",       0x1800 }, // Android Misc partition. 3MB.
+		{ "cache",     0x1E000 }, // Android Cache partition. 60MB.
+		{ "super",    0xBA0000 }  // Android Super dynamic partition. 5952MB.
+	}, parts_legacy[] = {
+		{ "vendor",   0x200000 }, // Android Vendor partition. 1GB
+		{ "APP",      0x600000 }, // Android System partition. 3GB.
+		{ "LNX",       0x10000 }, // Android Linux Kernel partition. 32MB.
+		{ "SOS",       0x20000 }, // Android Recovery partition. 64MB.
+		{ "DTB",         0x800 }, // Android Device Tree Reference partition. 1MB.
+		// Note: 16MB size is for aligning UDA. If any other tiny partition must be added, it should split the MDA one.
+		{ "MDA",        0x8000 }, // Android Encryption partition. 16MB.
+		{ "CAC",      0x15E000 }, // Android Cache partition. 700MB.
+		{ "MSC",        0x1800 }  // Android Misc partition. 3MB.
+	};
 
-	// Read current MBR.
-	sdmmc_storage_read(&sd_storage, 0, 1, &mbr);
+	if (part_info.and_dynamic)
+	{
+		for (u32 i = 0; i < ARRAY_SIZE(parts_dynamic); i++)
+			_create_gpt_partition(builder, parts_dynamic[i].name, copy_num, linux_part_guid, parts_dynamic[i].size);
+		_create_gpt_partition(builder, "userdata", copy_num, linux_part_guid, size_lba - (AND_SYS_SIZE_MB << 11));
+	}
+	else
+	{
+		for (u32 i = 0; i < ARRAY_SIZE(parts_legacy); i++)
+			_create_gpt_partition(builder, parts_legacy[i].name, copy_num, linux_part_guid, parts_legacy[i].size);
+		_create_gpt_partition(builder, "UDA", copy_num, linux_part_guid, size_lba - (AND_LEGACY_MB << 11));
+	}
+}
 
-	// Copy over metadata if they exist.
-	if (*(u32 *)&part_info.mbr_old.bootstrap[0x80])
-		memcpy(&mbr.bootstrap[0x80], &part_info.mbr_old.bootstrap[0x80], 64);
-	if (*(u32 *)&part_info.mbr_old.bootstrap[0xE0])
-		memcpy(&mbr.bootstrap[0xE0], &part_info.mbr_old.bootstrap[0xE0], 208);
+static void _create_fat_partition(gpt_builder_t *builder)
+{
+	if (!part_info.size[PART_FAT])
+		return;
 
-	// Clear the first 16MB.
-	memset((void *)SDMMC_ALT_DMA_BUFFER, 0, AU_ALIGN_BYTES);
-	sdmmc_storage_write(&sd_storage, 0, AU_ALIGN_SECTORS, (void *)SDMMC_ALT_DMA_BUFFER);
+	gpt_entry_t *entry = _create_gpt_partition(builder, "hos_data", 0, basic_part_guid, part_info.size[PART_FAT] << 11);
+	part_info.fat_start = entry->lba_start;
+
+	// U-Boot needs the legacy bootable attribute.
+	if (part_info.size[PART_L4T] || part_info.size[PART_ANDROID])
+		entry->attrs = BIT(2);
+}
+
+static u32 _get_count(u32 type)
+{
+	return !part_info.size[type] ? 0 : part_info.is_double[type] ? 2 : 1;
+}
+
+static u32 _get_sectors(u32 type)
+{
+	return (part_info.size[type] << 11) / _get_count(type);
+}
+
+static void _create_partitions(gpt_builder_t *builder)
+{
+	const bool has_linux = part_info.size[PART_L4T] || part_info.size[PART_ANDROID];
+
+	// On SD, FAT is the first one.
+	if (part_info.drive == DRIVE_SD)
+		_create_fat_partition(builder);
+
+	if (part_info.size[PART_L4T])
+		_create_gpt_partition(builder, "l4t", 0, linux_part_guid, part_info.size[PART_L4T] << 11);
+
+	for (u32 i = 0; i < _get_count(PART_ANDROID); i++)
+		_create_android_partitions(builder, i, _get_sectors(PART_ANDROID));
+
+	for (u32 i = 0; i < _get_count(PART_EMUMMC); i++)
+		_create_gpt_partition(builder, "emummc", i, emummc_part_guid, _get_sectors(PART_EMUMMC));
+
+	if (part_info.drive == DRIVE_EMMC)
+		_create_fat_partition(builder);
+
+	// An emuSD has its own partition table, that's in front of the FAT partition.
+	for (u32 i = 0; i < _get_count(PART_EMUSD); i++)
+	{
+		_create_gpt_partition(builder, "emusd_mbr", i, emusd_mbr_part_guid, EMU_SD_MBR_MB << 11);
+		gpt_entry_t *entry = _create_gpt_partition(builder, "emusd", i, basic_part_guid, _get_sectors(PART_EMUSD) - (EMU_SD_MBR_MB << 11));
+
+		// U-Boot can use it if there's no other FAT partition.
+		if (has_linux && !part_info.size[PART_FAT] && !i)
+			entry->attrs = BIT(2);
+	}
+}
+
+static void _add_mbr_partition(mbr_t *mbr, u32 *mbr_idx, u8 type, const gpt_entry_t *entry)
+{
+	mbr->partitions[*mbr_idx].type      = type;
+	mbr->partitions[*mbr_idx].start_sct = entry->lba_start;
+	mbr->partitions[*mbr_idx].size_sct  = entry->lba_end - entry->lba_start + 1;
+	(*mbr_idx)++;
+}
+
+static void _create_mbr(mbr_t *mbr, const gpt_t *gpt, bool has_gpt)
+{
+	const s32 fat_idx = gpt_find_part(gpt, "hos_data", -1);
+	const s32 l4t_idx = gpt_find_part(gpt, "l4t", -1);
+	u32 mbr_idx = 0;
 
 	// Set disk signature.
-	se_rng_pseudo(random_number, sizeof(u32));
-	memcpy(&mbr.signature, random_number, sizeof(u32));
+	u8 random_number[SE_RNG_BLOCK_SIZE];
+	se_rng_pseudo(random_number, SE_RNG_BLOCK_SIZE);
+	memcpy(&mbr->signature, random_number, sizeof(u32));
+	mbr->boot_signature = 0xAA55;
 
-	// FAT partition as first.
-	u8 mbr_idx = 1;
+	// FAT partition is always first.
+	if (fat_idx != -1)
+		_add_mbr_partition(mbr, &mbr_idx, 0x0C, &gpt->entries[fat_idx]);
 
-	// Apply L4T Linux second to MBR if no Android.
-	if (part_info.l4t_size && !part_info.and_size)
+	if (part_info.drive == DRIVE_SD)
 	{
-		mbr.partitions[mbr_idx].type = 0x83; // Linux system partition.
-		mbr.partitions[mbr_idx].start_sct = AU_ALIGN_SECTORS + ((u32)part_info.hos_size << 11);
-		mbr.partitions[mbr_idx].size_sct = part_info.l4t_size << 11;
-		sdmmc_storage_write(&sd_storage, mbr.partitions[mbr_idx].start_sct, 0x800, (void *)SDMMC_ALT_DMA_BUFFER); // Clear the first 1MB.
-		mbr_idx++;
+		// Copy over metadata if they exist.
+		if (*(u32 *)&part_info.mbr_old.bootstrap[0x80])
+			memcpy(&mbr->bootstrap[0x80], &part_info.mbr_old.bootstrap[0x80], 64);
+		if (*(u32 *)&part_info.mbr_old.bootstrap[0xE0])
+			memcpy(&mbr->bootstrap[0xE0], &part_info.mbr_old.bootstrap[0xE0], 208);
+
+		// Linux only fits if there's no GPT.
+		if (l4t_idx != -1 && !has_gpt)
+			_add_mbr_partition(mbr, &mbr_idx, 0x83, &gpt->entries[l4t_idx]);
+
+		for (s32 i = -1; (i = gpt_find_part(gpt, "emummc", i)) != -1;)
+			_add_mbr_partition(mbr, &mbr_idx, 0xE0, &gpt->entries[i]);
+	}
+	else
+	{
+		// The FAT partition of an emuSD comes after the one for its partition table.
+		for (s32 i = -1; (i = gpt_find_part(gpt, "emusd_mbr", i)) != -1;)
+			_add_mbr_partition(mbr, &mbr_idx, 0x0C, &gpt->entries[i + 1]);
 	}
 
-	// emuMMC goes second or third. Next to L4T if no Android.
-	if (part_info.emu_size)
+	if (has_gpt)
 	{
-		mbr.partitions[mbr_idx].type = 0xE0; // emuMMC partition.
-		mbr.partitions[mbr_idx].start_sct = AU_ALIGN_SECTORS + ((u32)part_info.hos_size << 11) + (part_info.l4t_size << 11) + (part_info.and_size << 11);
-
-		if (!part_info.emu_double)
-			mbr.partitions[mbr_idx].size_sct = (part_info.emu_size << 11) - 0x800; // Reserve 1MB.
-		else
-		{
-			mbr.partitions[mbr_idx].size_sct = part_info.emu_size << 10;
-			mbr_idx++;
-
-			// 2nd emuMMC.
-			mbr.partitions[mbr_idx].type = 0xE0; // emuMMC partition.
-			mbr.partitions[mbr_idx].start_sct = mbr.partitions[mbr_idx - 1].start_sct + (part_info.emu_size << 10);
-			mbr.partitions[mbr_idx].size_sct = (part_info.emu_size << 10) - 0x800; // Reserve 1MB.
-		}
-		mbr_idx++;
+		// Set GPT protective partition.
+		mbr_part_t *part = &mbr->partitions[mbr_idx];
+		part->type                 = 0xEE;
+		part->start_sct            = 1;
+		part->size_sct             = 0xFFFFFFFF;
+		part->start_sct_chs.sector = 2;
+		memset(&part->end_sct_chs, 0xFF, sizeof(mbr_chs_t));
 	}
-
-	if (part_info.and_size)
-	{
-		gpt_t *gpt = zalloc(sizeof(gpt_t));
-		gpt_header_t gpt_hdr_backup = { 0 };
-
-		// Set GPT protective partition in MBR.
-		mbr.partitions[mbr_idx].type = 0xEE;
-		mbr.partitions[mbr_idx].start_sct = 1;
-		mbr.partitions[mbr_idx].size_sct = sd_storage.sec_cnt - 1;
-		mbr_idx++;
-
-		// Set GPT header.
-		memcpy(&gpt->header.signature, "EFI PART", 8);
-		gpt->header.revision = 0x10000;
-		gpt->header.size = 92;
-		gpt->header.my_lba = 1;
-		gpt->header.alt_lba = sd_storage.sec_cnt - 1;
-		gpt->header.first_use_lba = (sizeof(mbr_t) + sizeof(gpt_t)) >> 9;
-		gpt->header.last_use_lba = sd_storage.sec_cnt - 0x800 - 1; // sd_storage.sec_cnt - 33 is start of backup gpt partition entries.
-		se_rng_pseudo(random_number, SE_RNG_BLOCK_SIZE);
-		memcpy(gpt->header.disk_guid, random_number, 10);
-		memcpy(gpt->header.disk_guid + 10, "NYXGPT", 6);
-		gpt->header.part_ent_lba = 2;
-		gpt->header.part_ent_size = 128;
-
-		// Set FAT GPT partition manually.
-		const u8 basic_part_guid[] = { 0xA2, 0xA0, 0xD0, 0xEB,  0xE5, 0xB9,  0x33, 0x44,  0x87, 0xC0,  0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7 };
-		memcpy(gpt->entries[0].type_guid, basic_part_guid, 16);
-		se_rng_pseudo(random_number, SE_RNG_BLOCK_SIZE);
-		memcpy(gpt->entries[0].part_guid, random_number, SE_RNG_BLOCK_SIZE);
-
-		// Clear non-standard Windows MBR attributes. bit4: Read only, bit5: Shadow copy, bit6: Hidden, bit7: No drive letter.
-		gpt->entries[0].part_guid[7] = 0;
-
-		gpt->entries[0].lba_start = mbr.partitions[0].start_sct;
-		gpt->entries[0].lba_end = mbr.partitions[0].start_sct + mbr.partitions[0].size_sct - 1;
-		memcpy(gpt->entries[0].name, (u16[]) { 'h', 'o', 's', '_', 'd', 'a', 't', 'a' }, 16);
-
-		// Set the rest of GPT partitions.
-		u8  gpt_idx = 1;
-		u32 curr_part_lba = AU_ALIGN_SECTORS + ((u32)part_info.hos_size << 11);
-
-		// L4T partition.
-		if (part_info.l4t_size)
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, part_info.l4t_size << 11, "l4t", 6);
-
-		if (part_info.and_dynamic)
-		{
-			// Android Linux Kernel partition. 64MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,  0x20000, "boot", 8);
-
-			// Android Recovery partition. 64MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,  0x20000, "recovery", 16);
-
-			// Android Device Tree Reference partition. 1MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,    0x800, "dtb", 6);
-
-			// Android Misc partition. 3MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,   0x1800, "misc", 8);
-
-			// Android Cache partition. 60MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,  0x1E000, "cache", 10);
-
-			// Android Super dynamic partition. 5952MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, 0xBA0000, "super", 10);
-
-			// Android Userdata partition.
-			u32 uda_size = (part_info.and_size << 11) - 0xC00000; // Subtract the other partitions (6144MB).
-			if (!part_info.emu_size)
-				uda_size -= 0x800; // Reserve 1MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, uda_size, "userdata", 16);
-		}
-		else
-		{
-			// Android Vendor partition. 1GB
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, 0x200000, "vendor", 12);
-
-			// Android System partition. 3GB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, 0x600000, "APP", 6);
-
-			// Android Linux Kernel partition. 32MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,  0x10000, "LNX", 6);
-
-			// Android Recovery partition. 64MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,  0x20000, "SOS", 6);
-
-			// Android Device Tree Reference partition. 1MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,    0x800, "DTB", 6);
-
-			// Android Encryption partition. 16MB.
-			// Note: 16MB size is for aligning UDA. If any other tiny partition must be added, it should split the MDA one.
-			sdmmc_storage_write(&sd_storage, curr_part_lba, 0x8000, (void *)SDMMC_ALT_DMA_BUFFER); // Clear the whole of it.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,   0x8000, "MDA", 6);
-
-			// Android Cache partition. 700MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, 0x15E000, "CAC", 6);
-
-			// Android Misc partition. 3MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,   0x1800, "MSC", 6);
-
-			// Android Userdata partition.
-			u32 uda_size = (part_info.and_size << 11) - 0x998000; // Subtract the other partitions (4912MB).
-			if (!part_info.emu_size)
-				uda_size -= 0x800; // Reserve 1MB.
-			_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, uda_size, "UDA", 6);
-		}
-
-		// Handle emuMMC partitions manually.
-		if (part_info.emu_size)
-		{
-			// Set 1st emuMMC.
-			u8 emu_part_guid[] = { 0x00, 0x7E, 0xCA, 0x11,  0x00, 0x00,  0x00, 0x00,  0x00, 0x00,  'e', 'm', 'u', 'M', 'M', 'C' };
-			memcpy(gpt->entries[gpt_idx].type_guid, emu_part_guid, 16);
-			se_rng_pseudo(random_number, SE_RNG_BLOCK_SIZE);
-			memcpy(gpt->entries[gpt_idx].part_guid, random_number, SE_RNG_BLOCK_SIZE);
-			gpt->entries[gpt_idx].lba_start = curr_part_lba;
-			if (!part_info.emu_double)
-				gpt->entries[gpt_idx].lba_end = curr_part_lba + (part_info.emu_size << 11) - 0x800 - 1; // Reserve 1MB.
-			else
-				gpt->entries[gpt_idx].lba_end = curr_part_lba + (part_info.emu_size << 10) - 1;
-			memcpy(gpt->entries[gpt_idx].name, (u16[]) { 'e', 'm', 'u', 'm', 'm', 'c' }, 12);
-			gpt_idx++;
-
-			// Set 2nd emuMMC.
-			if (part_info.emu_double)
-			{
-				curr_part_lba += (part_info.emu_size << 10);
-				memcpy(gpt->entries[gpt_idx].type_guid, emu_part_guid, 16);
-				se_rng_pseudo(random_number, SE_RNG_BLOCK_SIZE);
-				memcpy(gpt->entries[gpt_idx].part_guid, random_number, SE_RNG_BLOCK_SIZE);
-				gpt->entries[gpt_idx].lba_start = curr_part_lba;
-				gpt->entries[gpt_idx].lba_end = curr_part_lba + (part_info.emu_size << 10) - 0x800 - 1; // Reserve 1MB.
-				memcpy(gpt->entries[gpt_idx].name, (u16[]) { 'e', 'm', 'u', 'm', 'm', 'c', '2' }, 14);
-				gpt_idx++;
-			}
-		}
-
-		// Set final GPT header parameters.
-		gpt->header.num_part_ents = gpt_idx;
-		gpt->header.part_ents_crc32 = crc32_calc(0, (const u8 *)gpt->entries, sizeof(gpt_entry_t) * gpt->header.num_part_ents);
-		gpt->header.crc32 = 0; // Set to 0 for calculation.
-		gpt->header.crc32 = crc32_calc(0, (const u8 *)&gpt->header, gpt->header.size);
-
-		// Set final backup GPT header parameters.
-		memcpy(&gpt_hdr_backup, &gpt->header, sizeof(gpt_header_t));
-		gpt_hdr_backup.my_lba = sd_storage.sec_cnt - 1;
-		gpt_hdr_backup.alt_lba = 1;
-		gpt_hdr_backup.part_ent_lba = sd_storage.sec_cnt - 33;
-		gpt_hdr_backup.crc32 = 0; // Set to 0 for calculation.
-		gpt_hdr_backup.crc32 = crc32_calc(0, (const u8 *)&gpt_hdr_backup, gpt_hdr_backup.size);
-
-		// Write main GPT.
-		sdmmc_storage_write(&sd_storage, gpt->header.my_lba, sizeof(gpt_t) >> 9, gpt);
-
-		// Write backup GPT partition table.
-		sdmmc_storage_write(&sd_storage, gpt_hdr_backup.part_ent_lba, ((sizeof(gpt_entry_t) * 128) >> 9), gpt->entries);
-
-		// Write backup GPT header.
-		sdmmc_storage_write(&sd_storage, gpt_hdr_backup.my_lba, 1, &gpt_hdr_backup);
-
-		free(gpt);
-	}
-
-	// Write MBR.
-	sdmmc_storage_write(&sd_storage, 0, 1, &mbr);
 }
 
-static int _emmc_prepare_and_flash_mbr_gpt()
+static int _prepare_and_flash_mbr_gpt()
 {
+	const bool keep_hos = part_info.size[PART_HOS] != 0;
+	const u32  sec_cnt  = part_info.storage->sec_cnt;
+	int res = 1;
+
+	mbr_t *mbr = zalloc(sizeof(mbr_t));
 	gpt_t *gpt = zalloc(sizeof(gpt_t));
-	gpt_header_t gpt_hdr_backup = { 0 };
+	gpt_header_t *gpt_hdr_backup = zalloc(sizeof(gpt_header_t));
+	gpt_builder_t builder = { gpt, 0, _get_hos_end_mb() << 11 };
 
-	memset((void *)SDMMC_ALT_DMA_BUFFER, 0, AU_ALIGN_BYTES);
+	if (part_info.drive == DRIVE_EMMC && emmc_set_partition(EMMC_GPP))
+		goto out;
 
-	// Read main GPT.
-	sdmmc_storage_read(&emmc_storage, 1, sizeof(gpt_t) >> 9, gpt);
-
-	// Set GPT header.
-	gpt->header.alt_lba = emmc_storage.sec_cnt - 1;
-	gpt->header.last_use_lba = emmc_storage.sec_cnt - 0x800 - 1; // emmc_storage.sec_cnt - 33 is start of backup gpt partition entries.
-
-	// Calculate HOS USER partition
-	u32 part_rsvd_size = (part_info.l4t_size << 11) + (part_info.and_size << 11);
-	part_rsvd_size += part_rsvd_size ? part_info.alignment : 0x800; // Only reserve 1MB if no extra partitions.
-	u32 hos_user_size = emmc_storage.sec_cnt - HOS_USER_SECTOR - part_rsvd_size;
-
-	// Get HOS USER partition index.
-	LIST_INIT(gpt_emmc);
-	emmc_gpt_parse(&gpt_emmc);
-	emmc_part_t *user_part = emmc_part_find(&gpt_emmc, "USER");
-	if (!user_part)
+	if (keep_hos)
 	{
-		emmc_gpt_free(&gpt_emmc);
-		free(gpt);
+		// Keep header and HOS partitions. The rest gets created again.
+		if (sdmmc_storage_read(part_info.storage, 1, sizeof(gpt_t) >> 9, gpt) || !_has_hos(gpt))
+			goto out;
 
-		return 1;
+		builder.idx = HOS_PARTS_NUM;
+		memset(&gpt->entries[HOS_PARTS_NUM], 0, sizeof(gpt_entry_t) * (128 - HOS_PARTS_NUM));
+
+		// Don't touch USER if the size doesn't change.
+		gpt_entry_t *user = &gpt->entries[HOS_PARTS_NUM - 1];
+		if (part_info.size[PART_HOS] != part_info.user_mb)
+			user->lba_end = user->lba_start + (part_info.size[PART_HOS] << 11) - 1;
 	}
-	u8 gpt_idx = user_part->index;
-	emmc_gpt_free(&gpt_emmc);
-
-	// HOS USER partition.
-	u32 curr_part_lba = gpt->entries[gpt_idx].lba_start;
-	gpt->entries[gpt_idx].lba_end = curr_part_lba + hos_user_size - 1;
-
-	curr_part_lba += hos_user_size;
-	gpt_idx++;
-
-	// L4T partition.
-	if (part_info.l4t_size)
+	else
 	{
-		u32 l4t_size = part_info.l4t_size << 11;
-		if (!part_info.and_size)
-			l4t_size -= 0x800; // Reserve 1MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, l4t_size, "l4t", 6);
+		// Set GPT header.
+		u8 random_number[SE_RNG_BLOCK_SIZE];
+		se_rng_pseudo(random_number, SE_RNG_BLOCK_SIZE);
+		memcpy(&gpt->header.signature, "EFI PART", 8);
+		gpt->header.revision      = 0x10000;
+		gpt->header.size          = 92;
+		gpt->header.my_lba        = 1;
+		gpt->header.first_use_lba = (sizeof(mbr_t) + sizeof(gpt_t)) >> 9;
+		gpt->header.part_ent_lba  = 2;
+		gpt->header.part_ent_size = sizeof(gpt_entry_t);
+		memcpy(gpt->header.disk_guid, random_number, 10);
+		memcpy(gpt->header.disk_guid + 10, "NYXGPT", 6);
 	}
 
-	if (part_info.and_size && part_info.and_dynamic)
-	{
-		// Android Linux Kernel partition. 64MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,  0x20000, "boot", 8);
+	_create_partitions(&builder);
 
-		// Android Recovery partition. 64MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,  0x20000, "recovery", 16);
-
-		// Android Device Tree Reference partition. 1MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,    0x800, "dtb", 6);
-
-		// Android Misc partition. 3MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,   0x1800, "misc", 8);
-
-		// Android Cache partition. 60MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,  0x1E000, "cache", 10);
-
-		// Android Super dynamic partition. 5952MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, 0xBA0000, "super", 10);
-
-		// Android Userdata partition.
-		u32 uda_size = (part_info.and_size << 11) - 0xC00000; // Subtract the other partitions (6144MB).
-		uda_size -= 0x800; // Reserve 1MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, uda_size, "userdata", 16);
-	}
-	else if (part_info.and_size)
-	{
-		// Android Vendor partition. 1GB
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, 0x200000, "vendor", 12);
-
-		// Android System partition. 3GB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, 0x600000, "APP", 6);
-
-		// Android Linux Kernel partition. 32MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,  0x10000, "LNX", 6);
-
-		// Android Recovery partition. 64MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,  0x20000, "SOS", 6);
-
-		// Android Device Tree Reference partition. 1MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,    0x800, "DTB", 6);
-
-		// Android Encryption partition. 16MB.
-		// Note: 16MB size is for aligning UDA. If any other tiny partition must be added, it should split the MDA one.
-		sdmmc_storage_write(&emmc_storage, curr_part_lba, 0x8000, (void *)SDMMC_ALT_DMA_BUFFER); // Clear the whole of it.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,   0x8000, "MDA", 6);
-
-		// Android Cache partition. 700MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, 0x15E000, "CAC", 6);
-
-		// Android Misc partition. 3MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba,   0x1800, "MSC", 6);
-
-		// Android Userdata partition.
-		u32 uda_size = (part_info.and_size << 11) - 0x998000; // Subtract the other partitions (4912MB).
-		uda_size -= 0x800; // Reserve 1MB.
-		_create_gpt_partition(gpt, &gpt_idx, &curr_part_lba, uda_size, "UDA", 6);
-	}
-
-	// Clear the rest of GPT partition table.
-	for (u32 i = gpt_idx; i < 128; i++)
-		memset(&gpt->entries[i], 0, sizeof(gpt_entry_t));
+	// The last partition must end before the backup GPT.
+	const u32 parts_end = builder.idx ? gpt->entries[builder.idx - 1].lba_end + 1 : 0;
+	if (parts_end > sec_cnt - 33 || (builder.idx > (keep_hos ? HOS_PARTS_NUM : 0) && parts_end > part_info.end_mb << 11))
+		goto out;
 
 	// Set final GPT header parameters.
-	gpt->header.num_part_ents = gpt_idx;
+	gpt->header.alt_lba         = sec_cnt - 1;
+	gpt->header.last_use_lba    = MAX(sec_cnt - 0x800, parts_end) - 1; // sec_cnt - 33 is start of backup gpt partition entries.
+	gpt->header.num_part_ents   = MAX(builder.idx, 1);
 	gpt->header.part_ents_crc32 = crc32_calc(0, (const u8 *)gpt->entries, sizeof(gpt_entry_t) * gpt->header.num_part_ents);
 	gpt->header.crc32 = 0; // Set to 0 for calculation.
 	gpt->header.crc32 = crc32_calc(0, (const u8 *)&gpt->header, gpt->header.size);
 
 	// Set final backup GPT header parameters.
-	memcpy(&gpt_hdr_backup, &gpt->header, sizeof(gpt_header_t));
-	gpt_hdr_backup.my_lba = emmc_storage.sec_cnt - 1;
-	gpt_hdr_backup.alt_lba = 1;
-	gpt_hdr_backup.part_ent_lba = emmc_storage.sec_cnt - 33;
-	gpt_hdr_backup.crc32 = 0; // Set to 0 for calculation.
-	gpt_hdr_backup.crc32 = crc32_calc(0, (const u8 *)&gpt_hdr_backup, gpt_hdr_backup.size);
+	memcpy(gpt_hdr_backup, &gpt->header, sizeof(gpt_header_t));
+	gpt_hdr_backup->my_lba       = sec_cnt - 1;
+	gpt_hdr_backup->alt_lba      = 1;
+	gpt_hdr_backup->part_ent_lba = sec_cnt - 33;
+	gpt_hdr_backup->crc32 = 0; // Set to 0 for calculation.
+	gpt_hdr_backup->crc32 = crc32_calc(0, (const u8 *)gpt_hdr_backup, gpt_hdr_backup->size);
 
-	// Write main GPT.
-	sdmmc_storage_write(&emmc_storage, gpt->header.my_lba, sizeof(gpt_t) >> 9, gpt);
+	// Everything fits into the MBR of an SD card, unless there's Android or an emuSD.
+	const bool has_gpt = part_info.drive == DRIVE_EMMC || part_info.size[PART_ANDROID] || part_info.size[PART_EMUSD];
+	_create_mbr(mbr, gpt, has_gpt);
 
-	// Write backup GPT partition table.
-	sdmmc_storage_write(&emmc_storage, gpt_hdr_backup.part_ent_lba, ((sizeof(gpt_entry_t) * 128) >> 9), gpt->entries);
+	// Clear the first 16MB, if there's no HOS.
+	memset((void *)SDMMC_ALT_DMA_BUFFER, 0, AU_ALIGN_BYTES);
+	res = keep_hos ? 0 : sdmmc_storage_write(part_info.storage, 0, AU_ALIGN_SECTORS, (void *)SDMMC_ALT_DMA_BUFFER);
 
-	// Write backup GPT header.
-	sdmmc_storage_write(&emmc_storage, gpt_hdr_backup.my_lba, 1, &gpt_hdr_backup);
+	// Wipe the first 1MB of all new partitions to sanitize them as raw-empty. The encryption one of Android gets wiped completely.
+	for (u32 i = keep_hos ? HOS_PARTS_NUM : 0; i < builder.idx; i++)
+	{
+		const u32 size = gpt->entries[i].lba_end - gpt->entries[i].lba_start + 1;
+		res |= sdmmc_storage_write(part_info.storage, gpt->entries[i].lba_start, size == AU_ALIGN_SECTORS ? size : 0x800, (void *)SDMMC_ALT_DMA_BUFFER);
+	}
 
-	// Clear nand patrol.
-	u8 *buf = (u8 *)gpt;
-	memset(buf, 0, EMMC_BLOCKSIZE);
-	emmc_set_partition(EMMC_BOOT0);
-	sdmmc_storage_write(&emmc_storage, NAND_PATROL_SECTOR, 1, buf);
-	emmc_set_partition(EMMC_GPP);
+	if (has_gpt)
+	{
+		// Write main GPT.
+		res |= sdmmc_storage_write(part_info.storage, gpt->header.my_lba, sizeof(gpt_t) >> 9, gpt);
 
+		// Write backup GPT partition table.
+		res |= sdmmc_storage_write(part_info.storage, gpt_hdr_backup->part_ent_lba, (sizeof(gpt_entry_t) * 128) >> 9, gpt->entries);
+
+		// Write backup GPT header.
+		res |= sdmmc_storage_write(part_info.storage, gpt_hdr_backup->my_lba, 1, gpt_hdr_backup);
+	}
+
+	// Write MBR.
+	res |= sdmmc_storage_write(part_info.storage, 0, 1, mbr);
+
+	// Clear nand patrol, if the size of HOS changed.
+	if (keep_hos && part_info.size[PART_HOS] != part_info.user_mb)
+	{
+		memset(mbr, 0, EMMC_BLOCKSIZE);
+		res |= emmc_hw_part_write(EMMC_BOOT0, NAND_PATROL_SECTOR, 1, mbr);
+	}
+
+out:
+	free(mbr);
 	free(gpt);
+	free(gpt_hdr_backup);
 
-	return 0;
+	return res;
 }
 
-static lv_res_t _action_part_manager_ums_sd(lv_obj_t *btn)
+/*
+ * Linux and Android flashers. Installation files can be on the SD card or on the boot storage.
+ */
+
+static void _mount_install_drives()
 {
-	action_ums_sd(NULL);
+	boot_storage_mount();
+	sd_mount();
+	if (part_info.drive == DRIVE_EMMC)
+		emmc_initialize(false);
+}
+
+static void _unmount_install_drives()
+{
+	boot_storage_unmount();
+	sd_unmount();
+	emmc_end();
+}
+
+static bool _find_install_file(char *path, const char *name)
+{
+	s_printf(path, "sd:switchroot/install/%s", name);
+	if (!f_stat(path, NULL))
+		return true;
+
+	s_printf(path, "switchroot/install/%s", name);
+
+	return !f_stat(path, NULL);
+}
+
+static lv_res_t _action_part_manager_ums(lv_obj_t *btn)
+{
+	const u8 drive = part_info.drive;
+
+	_action_ums();
 
 	// Close and reopen partition manager.
 	lv_action_t close_btn_action = lv_btn_get_action(close_btn, LV_BTN_ACTION_CLICK);
 	close_btn_action(close_btn);
-	lv_obj_del(ums_mbox);
-	create_window_sd_partition_manager(NULL);
+	create_window_partition_manager(drive);
 
 	return LV_RES_INV;
 }
@@ -720,33 +943,17 @@ static lv_res_t _action_delete_linux_installer_files(lv_obj_t * btns, const char
 	{
 		char path[128];
 
-		sd_mount();
-
-		strcpy(path, "switchroot/install/l4t.");
+		_mount_install_drives();
 
 		// Delete all l4t.xx files.
-		u32 idx = 0;
-		while (true)
+		if (_find_install_file(path, "l4t.00"))
 		{
-			if (idx < 10)
-			{
-				path[23] = '0';
-				itoa(idx, &path[23 + 1], 10);
-			}
-			else
-				itoa(idx, &path[23], 10);
-
-			if (!f_stat(path, NULL))
-			{
-				f_unlink(path);
-			}
-			else
-				break;
-
-			idx++;
+			const u32 path_len = strlen(path) - 2;
+			for (u32 idx = 0; !f_unlink(path); s_printf(path + path_len, "%02d", idx))
+				idx++;
 		}
 
-		sd_unmount();
+		_unmount_install_drives();
 	}
 
 	return LV_RES_INV;
@@ -800,14 +1007,12 @@ static lv_res_t _action_flash_linux_data(lv_obj_t * btns, const char * txt)
 	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
 	lv_obj_set_top(mbox, true);
 
-	sd_mount();
-	if (part_info.emmc)
-		emmc_initialize(false);
+	_mount_install_drives();
 
 	int res = 0;
 	char *path = malloc(1024);
 	char *txt_buf = malloc(SZ_4K);
-	strcpy(path, "switchroot/install/l4t.00");
+	_find_install_file(path, "l4t.00");
 	u32 path_len = strlen(path) - 2;
 
 	FIL fp;
@@ -846,13 +1051,7 @@ static lv_res_t _action_flash_linux_data(lv_obj_t * btns, const char * txt)
 			memset(&fp, 0, sizeof(fp));
 			currPartIdx++;
 
-			if (currPartIdx < 10)
-			{
-				path[path_len] = '0';
-				itoa(currPartIdx, &path[path_len + 1], 10);
-			}
-			else
-				itoa(currPartIdx, &path[path_len], 10);
+			s_printf(path + path_len, "%02d", currPartIdx);
 
 			// Try to open the next file part
 			res = f_open(&fp, path, FA_READ);
@@ -872,13 +1071,13 @@ static lv_res_t _action_flash_linux_data(lv_obj_t * btns, const char * txt)
 		retryCount = 0;
 		num = MIN(total_size_sct, 8192);
 
-		// Read next data block from SD.
+		// Read next data block.
 		res = f_read_fast(&fp, buf, num << 9);
 		manual_system_maintenance(false);
 
 		if (res)
 		{
-			lv_label_set_text(lbl_status, "#FFDD00 Error:# Reading from SD!");
+			lv_label_set_text(lbl_status, "#FFDD00 Error:# Reading the image!");
 			manual_system_maintenance(true);
 
 			f_close(&fp);
@@ -897,9 +1096,9 @@ static lv_res_t _action_flash_linux_data(lv_obj_t * btns, const char * txt)
 			msleep(150);
 			manual_system_maintenance(true);
 
-			if (retryCount >= 3)
+			if (retryCount++ >= 3)
 			{
-				lv_label_set_text(lbl_status, "#FFDD00 Error:# Writing to SD!");
+				lv_label_set_text(lbl_status, "#FFDD00 Error:# Writing the image!");
 				manual_system_maintenance(true);
 
 				f_close(&fp);
@@ -946,9 +1145,7 @@ exit:
 		lv_mbox_add_btns(mbox, mbox_btn_map2, _action_delete_linux_installer_files);
 	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
 
-	sd_unmount();
-	if (part_info.emmc)
-		emmc_end();
+	_unmount_install_drives();
 
 	return LV_RES_INV;
 }
@@ -1058,13 +1255,10 @@ static lv_res_t _action_check_flash_linux(lv_obj_t *btn)
 
 	manual_system_maintenance(true);
 
-	sd_mount();
-	if (part_info.emmc)
-		emmc_initialize(false);
+	_mount_install_drives();
 
 	// Check if L4T image exists.
-	strcpy(path, "switchroot/install/l4t.00");
-	if (f_stat(path, NULL))
+	if (!_find_install_file(path, "l4t.00"))
 	{
 		lv_label_set_text(lbl_status, "#FFDD00 Error:# Installation files not found!");
 		goto error;
@@ -1079,18 +1273,12 @@ static lv_res_t _action_check_flash_linux(lv_obj_t *btn)
 	}
 
 	u32 idx = 0;
-	path[23] = 0;
+	const u32 path_len = strlen(path) - 2;
 
 	// Validate L4T images and consolidate their info.
 	while (true)
 	{
-		if (idx < 10)
-		{
-			path[23] = '0';
-			itoa(idx, &path[23 + 1], 10);
-		}
-		else
-			itoa(idx, &path[23], 10);
+		s_printf(path + path_len, "%02d", idx);
 
 		// Check for alignment.
 		if (f_stat(path, &fno))
@@ -1101,13 +1289,7 @@ static lv_res_t _action_check_flash_linux(lv_obj_t *btn)
 		{
 			// Get next part filename.
 			idx++;
-			if (idx < 10)
-			{
-				path[23] = '0';
-				itoa(idx, &path[23 + 1], 10);
-			}
-			else
-				itoa(idx, &path[23], 10);
+			s_printf(path + path_len, "%02d", idx);
 
 			// If it exists, unaligned size for current part is not permitted.
 			if (!f_stat(path, NULL)) // NULL: Don't override current part fs info.
@@ -1148,9 +1330,7 @@ error:
 exit:
 	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
 
-	sd_unmount();
-	if (part_info.emmc)
-		emmc_end();
+	_unmount_install_drives();
 
 	return LV_RES_OK;
 }
@@ -1171,12 +1351,14 @@ static lv_res_t _action_reboot_recovery(lv_obj_t * btns, const char * txt)
 		b_cfg->boot_cfg = BOOT_CFG_FROM_ID | BOOT_CFG_AUTOBOOT_EN;
 
 		// Set id to Android.
-		strcpy((char *)b_cfg->id, "SWANDR");
+		strcpy((char *)b_cfg->id, android_slot == 2 ? "SWANDR2" : "SWANDR");
 
 		void (*main_ptr)() = (void *)nyx_str->hekate;
 
 		// Deinit hardware.
+		boot_storage_end();
 		sd_end();
+		emmc_end();
 		hw_deinit(false);
 
 		// Chainload to hekate main.
@@ -1184,6 +1366,65 @@ static lv_res_t _action_reboot_recovery(lv_obj_t * btns, const char * txt)
 	}
 
 	return LV_RES_INV;
+}
+
+// The partitions of a 2nd Android have the same names with a 2 at the end.
+static const gpt_entry_t *_find_android_part(const gpt_t *gpt, const char *name, const char *name_legacy, u32 slot)
+{
+	char part_names[2][16];
+	s_printf(part_names[0], slot == 2 ? "%s2" : "%s", name);
+	s_printf(part_names[1], slot == 2 ? "%s2" : "%s", name_legacy);
+
+	for (u32 i = 0; i < MIN(gpt->header.num_part_ents, 128); i++)
+	{
+		char entry_name[37];
+		gpt_get_name(entry_name, &gpt->entries[i]);
+		if (!strcmp(entry_name, part_names[0]) || !strcmp(entry_name, part_names[1]))
+			return &gpt->entries[i];
+	}
+
+	return NULL;
+}
+
+static void _flash_android_image(const gpt_t *gpt, char *txt_buf, const char *desc, const char *name, const char *name_legacy, const char *file, const char *file_alt)
+{
+	char path[128];
+	txt_buf += strlen(txt_buf);
+
+	if (!_find_install_file(path, file) && !_find_install_file(path, file_alt))
+	{
+		s_printf(txt_buf, "#FF8000 Warning:# %s image not found!\n", desc);
+		return;
+	}
+
+	const gpt_entry_t *part = _find_android_part(gpt, name, name_legacy, android_slot);
+	if (!part)
+	{
+		s_printf(txt_buf, "#FF8000 Warning:# %s partition not found!\n", desc);
+		return;
+	}
+
+	u32 file_size = 0;
+	u8 *file_buf = boot_storage_file_read(path, &file_size);
+
+	// Align it to the block size.
+	const u32 num_sectors = ALIGN(file_size, SD_BLOCKSIZE) / SD_BLOCKSIZE;
+	u8 *buf = zalloc(num_sectors * SD_BLOCKSIZE);
+	if (file_buf)
+		memcpy(buf, file_buf, file_size);
+
+	if (num_sectors > part->lba_end - part->lba_start + 1)
+		s_printf(txt_buf, "#FF8000 Warning:# %s image too big!\n", desc);
+	else if (!file_buf || sdmmc_storage_write(part_info.storage, part->lba_start, num_sectors, buf))
+		s_printf(txt_buf, "#FF8000 Warning:# %s image failed to flash!\n", desc);
+	else
+	{
+		s_printf(txt_buf, "#C7EA46 Success:# %s image flashed!\n", desc);
+		f_unlink(path);
+	}
+
+	free(file_buf);
+	free(buf);
 }
 
 static lv_res_t _action_flash_android_data(lv_obj_t * btns, const char * txt)
@@ -1198,7 +1439,6 @@ static lv_res_t _action_flash_android_data(lv_obj_t * btns, const char * txt)
 		return LV_RES_INV;
 
 	// Flash Android components.
-	char path[128];
 	gpt_t *gpt = zalloc(sizeof(gpt_t));
 	char *txt_buf = malloc(SZ_4K);
 
@@ -1223,9 +1463,7 @@ static lv_res_t _action_flash_android_data(lv_obj_t * btns, const char * txt)
 
 	manual_system_maintenance(true);
 
-	sd_mount();
-	if (part_info.emmc)
-		emmc_initialize(false);
+	_mount_install_drives();
 
 	// Read main GPT.
 	sdmmc_storage_read(part_info.storage, 1, sizeof(gpt_t) >> 9, gpt);
@@ -1237,203 +1475,28 @@ static lv_res_t _action_flash_android_data(lv_obj_t * btns, const char * txt)
 		goto error;
 	}
 
-	u32 offset_sct = 0;
-	u32 size_sct = 0;
-
-	// Check if Kernel image should be flashed.
-	strcpy(path, "switchroot/install/boot.img");
-	if (f_stat(path, NULL))
-	{
-		s_printf(txt_buf, "#FF8000 Warning:# Kernel image not found!\n");
-		goto boot_img_not_found;
-	}
-
-	// Find Kernel partition.
-	for (u32 i = 0; i < gpt->header.num_part_ents; i++)
-	{
-		if (!memcmp(gpt->entries[i].name, (u16[]) { 'L', 'N', 'X' },      6) ||
-			!memcmp(gpt->entries[i].name, (u16[]) { 'b', 'o', 'o', 't' }, 8))
-		{
-			offset_sct = gpt->entries[i].lba_start;
-			size_sct = (gpt->entries[i].lba_end + 1) - gpt->entries[i].lba_start;
-			break;
-		}
-	}
-
-	// Flash Kernel.
-	if (offset_sct && size_sct)
-	{
-		u32 file_size = 0;
-		u8 *buf = sd_file_read(path, &file_size);
-
-		if (file_size % 0x200)
-		{
-			file_size = ALIGN(file_size, 0x200);
-			u8 *buf_tmp = zalloc(file_size);
-			memcpy(buf_tmp, buf, file_size);
-			free(buf);
-			buf = buf_tmp;
-		}
-
-		if ((file_size >> 9) > size_sct)
-			s_printf(txt_buf, "#FF8000 Warning:# Kernel image too big!\n");
-		else
-		{
-			sdmmc_storage_write(part_info.storage, offset_sct, file_size >> 9, buf);
-
-			s_printf(txt_buf, "#C7EA46 Success:# Kernel image flashed!\n");
-			f_unlink(path);
-		}
-
-		free(buf);
-	}
-	else
-		s_printf(txt_buf, "#FF8000 Warning:# Kernel partition not found!\n");
-
-boot_img_not_found:
-	lv_label_set_text(lbl_status, txt_buf);
-	manual_system_maintenance(true);
-
-	// Check if Recovery should be flashed.
-	strcpy(path, "switchroot/install/recovery.img");
-	if (f_stat(path, NULL))
-	{
-		// Not found, try twrp.img instead.
-		strcpy(path, "switchroot/install/twrp.img");
-		if (f_stat(path, NULL))
-		{
-			strcat(txt_buf, "#FF8000 Warning:# Recovery image not found!\n");
-			goto recovery_not_found;
-		}
-	}
-
-	offset_sct = 0;
-	size_sct = 0;
-
-	// Find Recovery partition.
-	for (u32 i = 0; i < gpt->header.num_part_ents; i++)
-	{
-		if (!memcmp(gpt->entries[i].name, (u16[]) { 'S', 'O', 'S' },                           6) ||
-			!memcmp(gpt->entries[i].name, (u16[]) { 'r', 'e', 'c', 'o', 'v', 'e', 'r', 'y' }, 16))
-		{
-			offset_sct = gpt->entries[i].lba_start;
-			size_sct = (gpt->entries[i].lba_end + 1) - gpt->entries[i].lba_start;
-			break;
-		}
-	}
-
-	// Flash Recovery.
-	if (offset_sct && size_sct)
-	{
-		u32 file_size = 0;
-		u8 *buf = sd_file_read(path, &file_size);
-
-		if (file_size % 0x200)
-		{
-			file_size = ALIGN(file_size, 0x200);
-			u8 *buf_tmp = zalloc(file_size);
-			memcpy(buf_tmp, buf, file_size);
-			free(buf);
-			buf = buf_tmp;
-		}
-
-		if ((file_size >> 9) > size_sct)
-			strcat(txt_buf, "#FF8000 Warning:# Recovery image too big!\n");
-		else
-		{
-			sdmmc_storage_write(part_info.storage, offset_sct, file_size >> 9, buf);
-			strcat(txt_buf, "#C7EA46 Success:# Recovery image flashed!\n");
-			f_unlink(path);
-		}
-
-		free(buf);
-	}
-	else
-		strcat(txt_buf, "#FF8000 Warning:# Recovery partition not found!\n");
-
-recovery_not_found:
-	lv_label_set_text(lbl_status, txt_buf);
-	manual_system_maintenance(true);
-
-	// Check if Device Tree should be flashed.
-	strcpy(path, "switchroot/install/nx-plat.dtimg");
-	if (f_stat(path, NULL))
-	{
-		strcpy(path, "switchroot/install/tegra210-icosa.dtb");
-		if (f_stat(path, NULL))
-		{
-			strcat(txt_buf, "#FF8000 Warning:# DTB image not found!");
-			goto dtb_not_found;
-		}
-	}
-
-	offset_sct = 0;
-	size_sct = 0;
-
-	// Find Device Tree partition.
-	for (u32 i = 0; i < gpt->header.num_part_ents; i++)
-	{
-		if (!memcmp(gpt->entries[i].name, (u16[]) { 'D', 'T', 'B' }, 6) ||
-			!memcmp(gpt->entries[i].name, (u16[]) { 'd', 't', 'b' }, 6))
-		{
-			offset_sct = gpt->entries[i].lba_start;
-			size_sct = (gpt->entries[i].lba_end + 1) - gpt->entries[i].lba_start;
-			break;
-		}
-	}
-
-	// Flash Device Tree.
-	if (offset_sct && size_sct)
-	{
-		u32 file_size = 0;
-		u8 *buf = sd_file_read(path, &file_size);
-
-		if (file_size % 0x200)
-		{
-			file_size = ALIGN(file_size, 0x200);
-			u8 *buf_tmp = zalloc(file_size);
-			memcpy(buf_tmp, buf, file_size);
-			free(buf);
-			buf = buf_tmp;
-		}
-
-		if ((file_size >> 9) > size_sct)
-			strcat(txt_buf, "#FF8000 Warning:# DTB image too big!");
-		else
-		{
-			sdmmc_storage_write(part_info.storage, offset_sct, file_size >> 9, buf);
-			strcat(txt_buf, "#C7EA46 Success:# DTB image flashed!");
-			f_unlink(path);
-		}
-
-		free(buf);
-	}
-	else
-		strcat(txt_buf, "#FF8000 Warning:# DTB partition not found!");
-
-dtb_not_found:
+	// Flash everything that's found.
+	txt_buf[0] = 0;
+	_flash_android_image(gpt, txt_buf, "Kernel",   "boot",     "LNX", "boot.img",       "boot.img");
+	_flash_android_image(gpt, txt_buf, "Recovery", "recovery", "SOS", "recovery.img",   "twrp.img");
+	_flash_android_image(gpt, txt_buf, "DTB",      "dtb",      "DTB", "nx-plat.dtimg",  "tegra210-icosa.dtb");
 	lv_label_set_text(lbl_status, txt_buf);
 
 	// Check if Recovery is flashed unconditionally.
-	u8 *rec = malloc(SD_BLOCKSIZE);
-	for (u32 i = 0; i < gpt->header.num_part_ents; i++)
+	const gpt_entry_t *rec_part = _find_android_part(gpt, "recovery", "SOS", android_slot);
+	if (rec_part)
 	{
-		if (!memcmp(gpt->entries[i].name, (u16[]) { 'S', 'O', 'S' },                           6) ||
-			!memcmp(gpt->entries[i].name, (u16[]) { 'r', 'e', 'c', 'o', 'v', 'e', 'r', 'y' }, 16))
-		{
-			sdmmc_storage_read(part_info.storage, gpt->entries[i].lba_start, 1, rec);
-			if (!memcmp(rec, "ANDROID", 7))
-				boot_recovery = true;
-			break;
-		}
+		u8 *rec = zalloc(SD_BLOCKSIZE);
+		sdmmc_storage_read(part_info.storage, rec_part->lba_start, 1, rec);
+		boot_recovery = !memcmp(rec, "ANDROID", 7);
+		free(rec);
 	}
-	free(rec);
 
 error:
 	if (boot_recovery)
 	{
 		// If a Recovery partition was found, ask user if rebooting into it is wanted.
-		strcat(txt_buf,"\n\nDo you want to reboot into Recovery\nto finish Android installation?");
+		strcat(txt_buf,"\nDo you want to reboot into Recovery\nto finish Android installation?");
 		lv_label_set_text(lbl_status, txt_buf);
 		lv_mbox_add_btns(mbox, mbox_btn_map2, _action_reboot_recovery);
 	}
@@ -1445,14 +1508,12 @@ error:
 	free(txt_buf);
 	free(gpt);
 
-	sd_unmount();
-	if (part_info.emmc)
-		emmc_end();
+	_unmount_install_drives();
 
 	return LV_RES_INV;
 }
 
-static lv_res_t _action_flash_android(lv_obj_t *btn)
+static void _create_mbox_flash_android()
 {
 	lv_obj_t *dark_bg = lv_obj_create(lv_scr_act(), NULL);
 	lv_obj_set_style(dark_bg, &mbox_darken);
@@ -1475,21 +1536,47 @@ static lv_res_t _action_flash_android(lv_obj_t *btn)
 	lv_mbox_add_btns(mbox, mbox_btn_map, _action_flash_android_data);
 	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
 	lv_obj_set_top(mbox, true);
+}
+
+static lv_res_t _action_flash_android_slot(lv_obj_t *btns, const char *txt)
+{
+	int btn_idx = lv_btnm_get_pressed(btns);
+
+	nyx_mbox_action(btns, txt);
+
+	if (btn_idx < 2)
+	{
+		android_slot = btn_idx + 1;
+		_create_mbox_flash_android();
+	}
+
+	return LV_RES_INV;
+}
+
+static lv_res_t _action_flash_android(lv_obj_t *btn)
+{
+	static const char *mbox_btn_map[] = { "\222First", "\222Second", "\222Cancel", "" };
+
+	// Check if Android is installed twice.
+	gpt_t *gpt = emu_read_gpt(part_info.drive);
+	const bool is_double = gpt && _find_android_part(gpt, "boot", "LNX", 1) && _find_android_part(gpt, "boot", "LNX", 2);
+	free(gpt);
+
+	android_slot = 1;
+	if (is_double)
+		emu_create_mbox("#FF8000 Android Flasher#\n\nFound two sets of Android partitions.\nPlease select the one to use.", LV_HOR_RES / 9 * 6, mbox_btn_map, _action_flash_android_slot);
+	else
+		_create_mbox_flash_android();
 
 	return LV_RES_OK;
 }
 
 static lv_res_t _action_part_manager_flash_options0(lv_obj_t *btns, const char *txt)
 {
-	int btn_idx = lv_btnm_get_pressed(btns);
-	if (part_info.emmc)
-		btn_idx++;
-
-	switch (btn_idx)
+	switch (lv_btnm_get_pressed(btns))
 	{
 	case 0:
-		action_ums_sd(NULL);
-		lv_obj_del(ums_mbox);
+		_action_ums();
 		break;
 	case 1:
 		_action_check_flash_linux(NULL);
@@ -1507,15 +1594,10 @@ static lv_res_t _action_part_manager_flash_options0(lv_obj_t *btns, const char *
 
 static lv_res_t _action_part_manager_flash_options1(lv_obj_t *btns, const char *txt)
 {
-	int btn_idx = lv_btnm_get_pressed(btns);
-	if (part_info.emmc)
-		btn_idx++;
-
-	switch (btn_idx)
+	switch (lv_btnm_get_pressed(btns))
 	{
 	case 0:
-		action_ums_sd(NULL);
-		lv_obj_del(ums_mbox);
+		_action_ums();
 		break;
 	case 1:
 		nyx_mbox_action(btns, txt);
@@ -1531,15 +1613,10 @@ static lv_res_t _action_part_manager_flash_options1(lv_obj_t *btns, const char *
 
 static lv_res_t _action_part_manager_flash_options2(lv_obj_t *btns, const char *txt)
 {
-	int btn_idx = lv_btnm_get_pressed(btns);
-	if (part_info.emmc)
-		btn_idx++;
-
-	switch (btn_idx)
+	switch (lv_btnm_get_pressed(btns))
 	{
 	case 0:
-		action_ums_sd(NULL);
-		lv_obj_del(ums_mbox);
+		_action_ums();
 		break;
 	case 1:
 		nyx_mbox_action(btns, txt);
@@ -1555,8 +1632,8 @@ static lv_res_t _action_part_manager_flash_options2(lv_obj_t *btns, const char *
 
 static int _backup_and_restore_files(bool backup, lv_obj_t **labels)
 {
-	const char *src_drv = backup ? "sd:"  : "ram:";
-	const char *dst_drv = backup ? "ram:" : "sd:";
+	const char *src_drv = backup ? _get_drive_path() : "ram:";
+	const char *dst_drv = backup ? "ram:" : _get_drive_path();
 
 	int res = 0;
 	u32 total_size = 0;
@@ -1564,11 +1641,12 @@ static int _backup_and_restore_files(bool backup, lv_obj_t **labels)
 	char *path = malloc(0x1000);
 	path[0] = 0; // Set default as root folder.
 
-	// Check if Mariko Warmboot Storage exists in source drive.
+	// These don't have to be there, if hekate was started from another drive.
 	f_chdrive(src_drv);
-	bool backup_pld = !part_info.backup_possible && !f_stat("payload.bin", NULL);
+	const bool backup_pld = !part_info.backup_possible && f_stat("payload.bin", NULL) != FR_NO_FILE;
+	const bool copy_files = part_info.backup_possible || f_stat("bootloader", NULL) != FR_NO_FILE;
 
-	if (!part_info.backup_possible)
+	if (!part_info.backup_possible && copy_files)
 	{
 		// Change path to hekate/Nyx.
 		strcpy(path, "bootloader");
@@ -1579,16 +1657,14 @@ static int _backup_and_restore_files(bool backup, lv_obj_t **labels)
 	}
 
 	// Copy all or hekate/Nyx files.
-	res = _stat_and_copy_files(src_drv, dst_drv, path, &total_files, &total_size, labels);
+	if (copy_files)
+		res = _stat_and_copy_files(src_drv, dst_drv, path, &total_files, &total_size, labels);
 
-	// If incomplete backup mode, copy MWS and payload.bin also.
-	if (!res)
+	// If incomplete backup mode, copy payload.bin also.
+	if (!res && backup_pld)
 	{
-		if (!res && backup_pld)
-		{
-			strcpy(path, "payload.bin");
-			res = _copy_file(src_drv, dst_drv, path);
-		}
+		strcpy(path, "payload.bin");
+		res = _copy_file(src_drv, dst_drv, path);
 	}
 
 	free(path);
@@ -1596,58 +1672,143 @@ static int _backup_and_restore_files(bool backup, lv_obj_t **labels)
 	return res;
 }
 
-static lv_res_t _sd_create_mbox_start_partitioning()
+static void _set_flash_button(lv_obj_t *btn, bool enable)
+{
+	lv_obj_set_click(btn, enable);
+	lv_btn_set_state(btn, enable ? LV_BTN_STATE_REL : LV_BTN_STATE_INA);
+}
+
+static int _create_fat(bool restore, lv_obj_t *lbl_status, lv_obj_t **lbl_paths)
+{
+	const bool emmc = part_info.drive == DRIVE_EMMC;
+
+	lv_label_set_text(lbl_status, "#00DDFF Status:# Formatting FAT32 partition...");
+	manual_system_maintenance(true);
+
+	// If hekate was started from another drive, don't let this one become the boot storage. eMMC is searched before SD.
+	const bool no_boot_storage = emmc && boot_storage_get_drive() != DRIVE_EMMC;
+
+	sfd_init(part_info.storage, part_info.fat_start, part_info.size[PART_FAT] << 11);
+	int mkfs_error = sfd_format(emmc ? "SWITCH EMMC" : "SWITCH SD", true, no_boot_storage);
+	sfd_end();
+
+	if (mkfs_error)
+	{
+		char *txt_buf = malloc(SZ_4K);
+		s_printf(txt_buf, "#FFDD00 Error:# Failed to format disk (%d)!", mkfs_error);
+		if (!emmc && restore)
+			strcat(txt_buf, "\n\nRemove the SD card and check that is OK.\nIf not, format it, reinsert it and\npress #FF8000 POWER#!");
+		lv_label_set_text(lbl_status, txt_buf);
+		lv_label_set_text(lbl_paths[0], " ");
+		manual_system_maintenance(true);
+		free(txt_buf);
+
+		if (emmc || !restore)
+			return 1;
+
+		sd_end();
+
+		while (!(btn_wait() & BTN_POWER))
+			;
+	}
+
+	if (emu_drive_mount(part_info.drive))
+	{
+		lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to mount FAT32 partition!");
+		return 1;
+	}
+
+	if (restore)
+	{
+		lv_label_set_text(lbl_status, "#00DDFF Status:# Restoring files...");
+		manual_system_maintenance(true);
+
+		// Restore backed up files. If it fails, try again once more.
+		if (_backup_and_restore_files(false, lbl_paths) && _backup_and_restore_files(false, lbl_paths))
+		{
+			lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to restore files!");
+			return 1;
+		}
+	}
+
+	if (mkfs_error)
+		lv_label_set_text(lbl_status, "#00DDFF Status:# Restored files but the operation failed!");
+
+	return mkfs_error;
+}
+
+static int _format_hos_user()
+{
+	// Set size for FatFS. Align down to cluster size.
+	u32 user_sectors = ALIGN_DOWN(part_info.size[PART_HOS] << 11, 0x20);
+	disk_set_info(DRIVE_EMU, SET_SECTOR_COUNT, &user_sectors);
+
+	// BIS keys are already in place.
+	emmc_part_t user_part = { 0 };
+	user_part.lba_start = part_info.user_start;
+	user_part.lba_end   = part_info.user_start + (part_info.size[PART_HOS] << 11) - 1;
+	strcpy(user_part.name, "USER");
+	nx_emmc_bis_init(&user_part, true, &emmc_storage, 0);
+
+	// Format USER partition as FAT32 with 16KB cluster and PRF2SAFE.
+	u8 *buf = malloc(SZ_4M);
+	int res = f_mkfs("emu:", FM_FAT32 | FM_SFD | FM_PRF2, 16384, buf, SZ_4M);
+	free(buf);
+
+	nx_emmc_bis_end();
+
+	return res;
+}
+
+static lv_res_t _create_mbox_start_partitioning()
 {
 	lv_obj_t *dark_bg = lv_obj_create(lv_scr_act(), NULL);
 	lv_obj_set_style(dark_bg, &mbox_darken);
 	lv_obj_set_size(dark_bg, LV_HOR_RES, LV_VER_RES);
 
 	static const char *mbox_btn_map[] =  { "\251", "\222OK", "\251", "" };
-	static const char *mbox_btn_map1[] = { "\222SD UMS", "\222Flash Linux", "\222Flash Android", "\221OK", "" };
-	static const char *mbox_btn_map2[] = { "\222SD UMS", "\222Flash Linux", "\221OK", "" };
-	static const char *mbox_btn_map3[] = { "\222SD UMS", "\222Flash Android", "\221OK", "" };
+	static const char *mbox_btn_map1[] = { "\222UMS", "\222Flash Linux", "\222Flash Android", "\221OK", "" };
+	static const char *mbox_btn_map2[] = { "\222UMS", "\222Flash Linux", "\221OK", "" };
+	static const char *mbox_btn_map3[] = { "\222UMS", "\222Flash Android", "\221OK", "" };
 	lv_obj_t *mbox = lv_mbox_create(dark_bg, NULL);
 	lv_mbox_set_recolor_text(mbox, true);
 	lv_obj_set_width(mbox, LV_HOR_RES / 9 * 6);
 
-	lv_mbox_set_text(mbox, "#FF8000 SD Partition Manager#");
+	bool buttons_set = false;
+
+	char *txt_buf = malloc(SZ_4K);
+	s_printf(txt_buf, "#FF8000 %s Partition Manager#", emu_drive_name(part_info.drive));
+	const u32 title_len = strlen(txt_buf);
+	lv_mbox_set_text(mbox, txt_buf);
 	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
 	lv_obj_set_top(mbox, true);
 
-	bool buttons_set = false;
-
-	// Use safety wait if backup is not possible.
-	char *txt_buf = malloc(SZ_4K);
-	strcpy(txt_buf, "#FF8000 SD Partition Manager#\n\nSafety wait ends in ");
-	lv_mbox_set_text(mbox, txt_buf);
-
-	u32 seconds = 5;
-	u32 text_idx = strlen(txt_buf);
-	while (seconds)
+	for (u32 seconds = 5; seconds; seconds--)
 	{
-		s_printf(txt_buf + text_idx, "%d seconds...", seconds);
+		s_printf(txt_buf + title_len, "\n\nSafety wait ends in %d seconds...", seconds);
 		lv_mbox_set_text(mbox, txt_buf);
 		manual_system_maintenance(true);
 		msleep(1000);
-		seconds--;
 	}
 
-	lv_mbox_set_text(mbox,
-		"#FF8000 SD Partition Manager#\n\n"
-		"#FFDD00 Warning: Do you really want to continue?!#\n\n"
+	strcpy(txt_buf + title_len,
+		"\n\n#FFDD00 Warning: Do you really want to continue?!#\n\n"
 		"Press #FF8000 POWER# to Continue.\nPress #FF8000 VOL# to abort.");
+	lv_mbox_set_text(mbox, txt_buf);
 	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
 	manual_system_maintenance(true);
 
-	free(txt_buf);
-
-	if (!(btn_wait() & BTN_POWER))
-		goto exit;
+	const bool confirmed = btn_wait() & BTN_POWER;
 
 	// Start partitioning.
-	lv_mbox_set_text(mbox, "#FF8000 SD Partition Manager#");
+	txt_buf[title_len] = 0;
+	lv_mbox_set_text(mbox, txt_buf);
 	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
 	manual_system_maintenance(true);
+	free(txt_buf);
+
+	if (!confirmed)
+		goto exit;
 
 	lv_obj_t *lbl_status = lv_label_create(mbox, NULL);
 	lv_label_set_recolor(lbl_status, true);
@@ -1655,145 +1816,78 @@ static lv_res_t _sd_create_mbox_start_partitioning()
 	lv_obj_t *lbl_paths[2];
 
 	// Create backup/restore paths labels.
-	lbl_paths[0] = lv_label_create(mbox, NULL);
-	lv_label_set_text(lbl_paths[0], "/");
-	lv_label_set_long_mode(lbl_paths[0], LV_LABEL_LONG_DOT);
-	lv_cont_set_fit(lbl_paths[0], false, true);
-	lv_obj_set_width(lbl_paths[0], (LV_HOR_RES / 9 * 6) - LV_DPI / 2);
-	lv_label_set_align(lbl_paths[0], LV_LABEL_ALIGN_CENTER);
-	lbl_paths[1] = lv_label_create(mbox, NULL);
-	lv_label_set_text(lbl_paths[1], " ");
-	lv_label_set_long_mode(lbl_paths[1], LV_LABEL_LONG_DOT);
-	lv_cont_set_fit(lbl_paths[1], false, true);
-	lv_obj_set_width(lbl_paths[1], (LV_HOR_RES / 9 * 6) - LV_DPI / 2);
-	lv_label_set_align(lbl_paths[1], LV_LABEL_ALIGN_CENTER);
-
-	sd_mount();
-
-	FATFS ram_fs;
-
-	// Read current MBR.
-	sdmmc_storage_read(part_info.storage, 0, 1, &part_info.mbr_old);
-
-	lv_label_set_text(lbl_status, "#00DDFF Status:# Initializing Ramdisk...");
-	lv_label_set_text(lbl_paths[0], "Please wait...");
-	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
-	manual_system_maintenance(true);
-
-	// Initialize RAM disk.
-	if (ram_disk_init(&ram_fs, RAM_DISK_SZ))
+	for (u32 i = 0; i < 2; i++)
 	{
-		lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to initialize Ramdisk!");
-		goto error;
+		lbl_paths[i] = lv_label_create(mbox, NULL);
+		lv_label_set_text(lbl_paths[i], i ? " " : "Please wait...");
+		lv_label_set_long_mode(lbl_paths[i], LV_LABEL_LONG_DOT);
+		lv_cont_set_fit(lbl_paths[i], false, true);
+		lv_obj_set_width(lbl_paths[i], (LV_HOR_RES / 9 * 6) - LV_DPI / 2);
+		lv_label_set_align(lbl_paths[i], LV_LABEL_ALIGN_CENTER);
 	}
 
-	lv_label_set_text(lbl_status, "#00DDFF Status:# Backing up files...");
-	manual_system_maintenance(true);
+	const bool restore     = part_info.size[PART_FAT] && !part_info.skip_backup;
+	const bool resize_user = part_info.size[PART_HOS] && part_info.size[PART_HOS] != part_info.user_mb;
+	FATFS *ram_fs = zalloc(sizeof(FATFS));
 
-	// Do full or hekate/Nyx backup.
-	if (_backup_and_restore_files(true, lbl_paths))
+	// BIS keys are needed for formatting USER. Get them first, so nothing was changed yet if that fails.
+	if (resize_user)
 	{
-		if (part_info.backup_possible)
-			lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to back up files!");
-		else
-			lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to back up files!\nBootloader folder exceeds 1.2GB or corrupt!");
-
-		goto error;
-	}
-
-	f_unmount("sd:"); // Unmount SD card.
-
-	lv_label_set_text(lbl_status, "#00DDFF Status:# Formatting FAT32 partition...");
-	lv_label_set_text(lbl_paths[0], "Please wait...");
-	lv_label_set_text(lbl_paths[1], " ");
-	manual_system_maintenance(true);
-
-	// Set reserved size.
-	u32 part_rsvd_size = (part_info.emu_size << 11) + (part_info.l4t_size << 11) + (part_info.and_size << 11);
-	part_rsvd_size += part_rsvd_size ? part_info.alignment : 0; // Do not reserve alignment space if no extra partitions.
-	disk_set_info(DRIVE_SD, SET_SECTOR_COUNT, &part_rsvd_size);
-	u8 *buf = malloc(SZ_4M);
-
-	// Set cluster size to 64KB and try to format.
-	u32 cluster_size = 65536;
-	u32 mkfs_error = f_mkfs("sd:", FM_FAT32, cluster_size, buf, SZ_4M);
-
-	if (!mkfs_error)
-		goto mkfs_no_error;
-
-	// Retry formatting by halving cluster size, until one succeeds.
-	while (cluster_size > 4096)
-	{
-		cluster_size /= 2;
-		mkfs_error = f_mkfs("sd:", FM_FAT32, cluster_size, buf, SZ_4M);
-
-		if (!mkfs_error)
-			break;
-	}
-
-	if (mkfs_error)
-	{
-		// Failed to format.
-		s_printf((char *)buf, "#FFDD00 Error:# Failed to format disk (%d)!\n\n"
-			"Remove the SD card and check that is OK.\nIf not, format it, reinsert it and\npress #FF8000 POWER#!", mkfs_error);
-
-		lv_label_set_text(lbl_status, (char *)buf);
-		lv_label_set_text(lbl_paths[0], " ");
+		lv_label_set_text(lbl_status, "#00DDFF Status:# Generating BIS keys...");
+		lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
 		manual_system_maintenance(true);
 
-		sd_end();
-
-		while (!(btn_wait() & BTN_POWER));
-
-		sd_mount();
-
-		lv_label_set_text(lbl_status, "#00DDFF Status:# Restoring files...");
-		manual_system_maintenance(true);
-
-		// Restore backed up files back to SD.
-		if (_backup_and_restore_files(false, lbl_paths))
+		// The boot storage has the needed TSEC firmware.
+		if (boot_storage_mount() || emmc_initialize(false) || !emummc_raw_derive_bis_keys())
 		{
-			// Failed to restore files. Try again once more.
-			if (_backup_and_restore_files(false, lbl_paths))
-			{
-				lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to restore files!");
-				free(buf);
-				goto error;
-			}
-		}
-
-		lv_label_set_text(lbl_status, "#00DDFF Status:# Restored files but the operation failed!");
-		f_unmount("ram:");
-		free(buf);
-		goto error;
-	}
-
-mkfs_no_error:
-	free(buf);
-
-	// Remount sd card as it was unmounted from formatting it.
-	f_mount(&sd_fs, "sd:", 1); // Mount SD card.
-
-	lv_label_set_text(lbl_status, "#00DDFF Status:# Restoring files...");
-	manual_system_maintenance(true);
-
-	// Restore backed up files back to SD.
-	if (_backup_and_restore_files(false, lbl_paths))
-	{
-		// Failed to restore files. Try again once more.
-		if (_backup_and_restore_files(false, lbl_paths))
-		{
-			lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to restore files!");
+			lv_label_set_text(lbl_status, "#FFDD00 Error:# BIS keys are needed for formatting HOS USER!\nNothing was changed.");
 			goto error;
 		}
 	}
 
-	 // Unmount ramdisk.
-	f_unmount("ram:");
-	f_chdrive("sd:");
+	// It can be on the drive that gets partitioned.
+	boot_storage_unmount();
 
-	// Set Volume label.
-	f_setlabel("0:SWITCH SD");
+	if (part_info.drive == DRIVE_SD ? (sd_mount() && !sd_get_card_initialized()) : emmc_initialize(false))
+	{
+		lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to init the drive!");
+		goto error;
+	}
+
+	// Read current MBR.
+	sdmmc_storage_read(part_info.storage, 0, 1, &part_info.mbr_old);
+
+	if (restore)
+	{
+		lv_label_set_text(lbl_status, "#00DDFF Status:# Initializing Ramdisk...");
+		lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
+		manual_system_maintenance(true);
+
+		// Initialize RAM disk.
+		if (ram_disk_init(ram_fs, RAM_DISK_SZ))
+		{
+			lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to initialize Ramdisk!");
+			goto error;
+		}
+
+		lv_label_set_text(lbl_status, "#00DDFF Status:# Backing up files...");
+		manual_system_maintenance(true);
+
+		// Do full or hekate/Nyx backup.
+		if (emu_drive_mount(part_info.drive) || _backup_and_restore_files(true, lbl_paths))
+		{
+			if (part_info.backup_possible)
+				lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to back up files!");
+			else
+				lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to back up files!\nBootloader folder exceeds 1.2GB or corrupt!");
+
+			goto error;
+		}
+	}
+
+	// Unmount it, but keep it running.
+	sd_unmount();
+	emmc_unmount();
 
 	lv_label_set_text(lbl_status, "#00DDFF Status:# Flashing partition table...");
 	lv_label_set_text(lbl_paths[0], "Please wait...");
@@ -1801,264 +1895,93 @@ mkfs_no_error:
 	manual_system_maintenance(true);
 
 	// Prepare MBR and GPT header and partition entries and flash them.
-	_sd_prepare_and_flash_mbr_gpt();
+	if (_prepare_and_flash_mbr_gpt())
+	{
+		lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to write the partition table!");
+		goto error;
+	}
+
+	if (part_info.size[PART_FAT] && _create_fat(restore, lbl_status, lbl_paths))
+		goto error;
+
+	lv_label_set_text(lbl_paths[0], "Please wait...");
+	lv_label_set_text(lbl_paths[1], " ");
+
+	if (part_info.size[PART_EMUSD])
+	{
+		lv_label_set_text(lbl_status, "#00DDFF Status:# Formatting emuSD partition...");
+		manual_system_maintenance(true);
+
+		emu_part_t emusd_parts[EMU_PARTS_MAX] = { 0 };
+		emusd_type.find_parts(emusd_parts, part_info.drive);
+
+		int res = !emusd_parts[0].size;
+		if (part_info.drive == DRIVE_EMMC)
+			res = res || emmc_initialize(false);
+		for (u32 i = 0; i < EMU_PARTS_MAX && emusd_parts[i].size && !res; i++)
+			res = format_emusd_raw(&emusd_parts[i], part_info.drive);
+
+		if (res)
+		{
+			lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to format emuSD partition!");
+			goto error;
+		}
+	}
+
+	if (resize_user)
+	{
+		lv_label_set_text(lbl_status, "#00DDFF Status:# Formatting HOS USER partition...");
+		manual_system_maintenance(true);
+
+		if (emmc_initialize(false) || _format_hos_user())
+		{
+			lv_label_set_text(lbl_status, "#FFDD00 Error:# Failed to format HOS USER partition!");
+			goto error;
+		}
+	}
 
 	// Enable/Disable buttons depending on partition layout.
-	if (part_info.l4t_size)
-	{
-		lv_obj_set_click(btn_flash_l4t, true);
-		lv_btn_set_state(btn_flash_l4t, LV_BTN_STATE_REL);
-	}
-	else
-	{
-		lv_obj_set_click(btn_flash_l4t, false);
-		lv_btn_set_state(btn_flash_l4t, LV_BTN_STATE_INA);
-	}
+	const bool has_l4t     = part_info.size[PART_L4T] != 0;
+	const bool has_android = part_info.size[PART_ANDROID] != 0;
+	_set_flash_button(btn_flash_l4t,     has_l4t);
+	_set_flash_button(btn_flash_android, has_android);
 
-	// Enable/Disable buttons depending on partition layout.
-	if (part_info.and_size)
-	{
-		lv_obj_set_click(btn_flash_android, true);
-		lv_btn_set_state(btn_flash_android, LV_BTN_STATE_REL);
-	}
-	else
-	{
-		lv_obj_set_click(btn_flash_android, false);
-		lv_btn_set_state(btn_flash_android, LV_BTN_STATE_INA);
-	}
-
-	sd_unmount();
 	lv_label_set_text(lbl_status, "#00DDFF Status:# Done!");
 	manual_system_maintenance(true);
 
 	// Set buttons depending on what user chose to create.
-	if (part_info.l4t_size && part_info.and_size)
+	if (has_l4t && has_android)
 		lv_mbox_add_btns(mbox, mbox_btn_map1, _action_part_manager_flash_options0);
-	else if (part_info.l4t_size)
+	else if (has_l4t)
 		lv_mbox_add_btns(mbox, mbox_btn_map2, _action_part_manager_flash_options1);
-	else if (part_info.and_size)
+	else if (has_android)
 		lv_mbox_add_btns(mbox, mbox_btn_map3, _action_part_manager_flash_options2);
 
-	if (part_info.l4t_size || part_info.and_size)
-		buttons_set = true;
-
-	goto out;
+	buttons_set = has_l4t || has_android;
 
 error:
-	f_chdrive("sd:");
+	if (resize_user)
+		hos_bis_keys_clear();
 
-out:
-	lv_obj_del(lbl_paths[0]);
-	lv_obj_del(lbl_paths[1]);
-exit:
-	if (!buttons_set)
-		lv_mbox_add_btns(mbox, mbox_btn_map, nyx_mbox_action);
-	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
-	lv_obj_set_top(mbox, true);
+	f_unmount("ram:");
+	free(ram_fs);
 
-	// Disable partitioning button.
-	if (part_info.partition_button)
-		lv_btn_set_state(part_info.partition_button, LV_BTN_STATE_INA);
-
-	return LV_RES_OK;
-}
-
-static lv_res_t _emmc_create_mbox_start_partitioning()
-{
-	lv_obj_t *dark_bg = lv_obj_create(lv_scr_act(), NULL);
-	lv_obj_set_style(dark_bg, &mbox_darken);
-	lv_obj_set_size(dark_bg, LV_HOR_RES, LV_VER_RES);
-
-	static const char *mbox_btn_map[] =  { "\251", "\222OK", "\251", "" };
-	static const char *mbox_btn_map1[] = { "\222Flash Linux", "\222Flash Android", "\221OK", "" };
-	static const char *mbox_btn_map2[] = { "\222Flash Linux", "\221OK", "" };
-	static const char *mbox_btn_map3[] = { "\222Flash Android", "\221OK", "" };
-	lv_obj_t *mbox = lv_mbox_create(dark_bg, NULL);
-	lv_mbox_set_recolor_text(mbox, true);
-	lv_obj_set_width(mbox, LV_HOR_RES / 9 * 6);
-
-	lv_mbox_set_text(mbox, "#FF8000 eMMC Partition Manager#");
-	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
-	lv_obj_set_top(mbox, true);
-
-	bool buttons_set = false;
-
-	// Use safety wait if backup is not possible.
-	char *txt_buf = malloc(SZ_4K);
-	strcpy(txt_buf, "#FF8000 eMMC Partition Manager#\n\nSafety wait ends in ");
-	lv_mbox_set_text(mbox, txt_buf);
-
-	u32 seconds = 5;
-	u32 text_idx = strlen(txt_buf);
-	while (seconds)
-	{
-		s_printf(txt_buf + text_idx, "%d seconds...", seconds);
-		lv_mbox_set_text(mbox, txt_buf);
-		manual_system_maintenance(true);
-		msleep(1000);
-		seconds--;
-	}
-
-	lv_mbox_set_text(mbox,
-		"#FF8000 eMMC Partition Manager#\n\n"
-		"#FFDD00 Warning: Do you really want to continue?!#\n\n"
-		"Press #FF8000 POWER# to Continue.\nPress #FF8000 VOL# to abort.");
-	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
-	manual_system_maintenance(true);
-
-	if (!(btn_wait() & BTN_POWER))
-		goto exit;
-
-	// Start partitioning.
-	lv_mbox_set_text(mbox, "#FF8000 eMMC Partition Manager#");
-	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
-	manual_system_maintenance(true);
-
-	lv_obj_t *lbl_status = lv_label_create(mbox, NULL);
-	lv_label_set_recolor(lbl_status, true);
-
-	lv_obj_t *lbl_extra = lv_label_create(mbox, NULL);
-	lv_label_set_long_mode(lbl_extra, LV_LABEL_LONG_DOT);
-	lv_cont_set_fit(lbl_extra, false, true);
-	lv_obj_set_width(lbl_extra, (LV_HOR_RES / 9 * 6) - LV_DPI / 2);
-	lv_label_set_align(lbl_extra, LV_LABEL_ALIGN_CENTER);
-
-	lv_label_set_text(lbl_status, "#00DDFF Status:# Initializing...");
-	lv_label_set_text(lbl_extra, "Please wait...");
-	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
-	manual_system_maintenance(true);
-
-	if (emmc_initialize(false))
-	{
-		lv_label_set_text(lbl_extra, "#FFDD00 Failed to init eMMC!#");
-		goto exit;
-	}
-
-	emmc_set_partition(EMMC_GPP);
-
-	if (!emummc_raw_derive_bis_keys())
-	{
-		lv_label_set_text(lbl_extra, "#FFDD00 For formatting USER partition,#\n#FFDD00 BIS keys are needed!#");
-		emmc_end();
-		goto exit;
-	}
-
-	lv_label_set_text(lbl_status, "#00DDFF Status:# Flashing partition table...");
-	lv_label_set_text(lbl_extra, "Please wait...");
-	manual_system_maintenance(true);
-
-	// Prepare MBR and GPT header and partition entries and flash them.
-	if (_emmc_prepare_and_flash_mbr_gpt())
-		goto no_hos_user_part;
-
-	lv_label_set_text(lbl_status, "#00DDFF Status:# Formatting USER partition...");
-	lv_label_set_text(lbl_extra, "Please wait...");
-	manual_system_maintenance(true);
-
-	// Get USER partition and configure BIS and FatFS.
-	LIST_INIT(gpt);
-	emmc_gpt_parse(&gpt);
-	emmc_part_t *user_part = emmc_part_find(&gpt, "USER");
-
-	if (!user_part)
-	{
-no_hos_user_part:
-		s_printf(txt_buf, "#FF0000 HOS USER partition doesn't exist!#\nRestore HOS backup first...");
-		lv_label_set_text(lbl_extra, txt_buf);
-
-		emmc_gpt_free(&gpt);
-		emmc_end();
-
-		goto exit;
-	}
-
-	// Initialize BIS for eMMC. BIS keys should be already in place.
-	nx_emmc_bis_init(user_part, true, 0);
-
-	// Set BIS size for FatFS.
-	u32 user_sectors = user_part->lba_end - user_part->lba_start + 1;
-	disk_set_info(DRIVE_BIS, SET_SECTOR_COUNT,  &user_sectors);
-
-	// Enable writing.
-	bool allow_writes = true;
-	disk_set_info(DRIVE_BIS, SET_WRITE_PROTECT, &allow_writes);
-
-	// Format USER partition as FAT32 with 16KB cluster and PRF2SAFE.
-	u8 *buff = malloc(SZ_4M);
-	int mkfs_error = f_mkfs("bis:", FM_FAT32 | FM_SFD | FM_PRF2, 16384, buff, SZ_4M);
-
-	if (mkfs_error)
-	{
-		s_printf(txt_buf, "#FF0000 Failed (%d)!#\nPlease try again...\n", mkfs_error);
-		lv_label_set_text(lbl_extra, txt_buf);
-
-		free(buff);
-		emmc_end();
-
-		goto exit;
-	}
-
-	// Disable writes to BIS.
-	allow_writes = false;
-	disk_set_info(DRIVE_BIS, SET_WRITE_PROTECT, &allow_writes);
-
-	// Flush BIS cache, deinit, clear BIS keys slots and reinstate SBK.
-	nx_emmc_bis_end();
-	hos_bis_keys_clear();
-	emmc_gpt_free(&gpt);
+	boot_storage_unmount();
+	sd_unmount();
 	emmc_end();
 
-	// Enable/Disable buttons depending on partition layout.
-	if (part_info.l4t_size)
-	{
-		lv_obj_set_click(btn_flash_l4t, true);
-		lv_btn_set_state(btn_flash_l4t, LV_BTN_STATE_REL);
-	}
-	else
-	{
-		lv_obj_set_click(btn_flash_l4t, false);
-		lv_btn_set_state(btn_flash_l4t, LV_BTN_STATE_INA);
-	}
-
-	// Enable/Disable buttons depending on partition layout.
-	if (part_info.and_size)
-	{
-		lv_obj_set_click(btn_flash_android, true);
-		lv_btn_set_state(btn_flash_android, LV_BTN_STATE_REL);
-	}
-	else
-	{
-		lv_obj_set_click(btn_flash_android, false);
-		lv_btn_set_state(btn_flash_android, LV_BTN_STATE_INA);
-	}
-
-	lv_label_set_text(lbl_status, "#00DDFF Status:# Done!");
-	manual_system_maintenance(true);
-
-	// Set buttons depending on what user chose to create.
-	if (part_info.l4t_size && part_info.and_size)
-		lv_mbox_add_btns(mbox, mbox_btn_map1, _action_part_manager_flash_options0);
-	else if (part_info.l4t_size)
-		lv_mbox_add_btns(mbox, mbox_btn_map2, _action_part_manager_flash_options1);
-	else if (part_info.and_size)
-		lv_mbox_add_btns(mbox, mbox_btn_map3, _action_part_manager_flash_options2);
-
-	if (part_info.l4t_size || part_info.and_size)
-		buttons_set = true;
-
-	lv_obj_del(lbl_extra);
-
-exit:
-	free(txt_buf);
-
-	if (!buttons_set)
-		lv_mbox_add_btns(mbox, mbox_btn_map, nyx_mbox_action);
-	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
-	lv_obj_set_top(mbox, true);
+	lv_obj_del(lbl_paths[0]);
+	lv_obj_del(lbl_paths[1]);
 
 	// Disable partitioning button.
 	if (part_info.partition_button)
 		lv_btn_set_state(part_info.partition_button, LV_BTN_STATE_INA);
+
+exit:
+	if (!buttons_set)
+		lv_mbox_add_btns(mbox, mbox_btn_map, nyx_mbox_action);
+	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
+	lv_obj_set_top(mbox, true);
 
 	return LV_RES_OK;
 }
@@ -2067,19 +1990,16 @@ static lv_res_t _create_mbox_partitioning_option0(lv_obj_t *btns, const char *tx
 {
 	int btn_idx = lv_btnm_get_pressed(btns);
 
-	switch (btn_idx)
+	if (!btn_idx)
 	{
-	case 0:
-		action_ums_sd(NULL);
+		_action_ums();
 		return LV_RES_OK;
-	case 1:
-		nyx_mbox_action(btns, txt);
-		_sd_create_mbox_start_partitioning();
-		break;
-	case 2:
-		nyx_mbox_action(btns, txt);
-		break;
 	}
+
+	nyx_mbox_action(btns, txt);
+
+	if (btn_idx == 1)
+		_create_mbox_start_partitioning();
 
 	return LV_RES_INV;
 }
@@ -2091,68 +2011,45 @@ static lv_res_t _create_mbox_partitioning_option1(lv_obj_t *btns, const char *tx
 	nyx_mbox_action(btns, txt);
 
 	if (!btn_idx)
-	{
-		if (!part_info.emmc)
-			_sd_create_mbox_start_partitioning();
-		else
-			_emmc_create_mbox_start_partitioning();
-		return LV_RES_INV;
-	}
+		_create_mbox_start_partitioning();
 
-	return LV_RES_OK;
+	return LV_RES_INV;
 }
 
 static lv_res_t _create_mbox_partitioning_warn()
 {
-	lv_obj_t *dark_bg = lv_obj_create(lv_scr_act(), NULL);
-	lv_obj_set_style(dark_bg, &mbox_darken);
-	lv_obj_set_size(dark_bg, LV_HOR_RES, LV_VER_RES);
+	static const char *mbox_btn_map[] = { "\222UMS", "\222Start", "\222Cancel", "" };
+	static const char *mbox_btn_map2[] = { "\222Start", "\222Cancel", "" };
 
-	static const char *mbox_btn_map[] = { "\222SD UMS", "\222Start", "\222Cancel", "" };
-	static const char *mbox_btn_map1[] = { "\222Start", "\222Cancel", "" };
-	lv_obj_t * mbox = lv_mbox_create(dark_bg, NULL);
-	lv_mbox_set_recolor_text(mbox, true);
+	const bool emmc = part_info.drive == DRIVE_EMMC;
+	const bool keep_files = part_info.size[PART_FAT] && part_info.backup_possible;
+	const u8   boot_drive = boot_storage_get_drive();
 
 	char *txt_buf = malloc(SZ_4K);
-	lv_obj_set_width(mbox, LV_HOR_RES / 9 * 6);
-	lv_mbox_set_text(mbox, "#FF8000 Partition Manager#");
+	s_printf(txt_buf, "#FF8000 Partition Manager#\n\n#FFDD00 Warning: This will partition the %s!#\n\n", emmc ? "eMMC" : "SD Card");
 
-	lv_obj_t *lbl_status = lv_label_create(mbox, NULL);
-	lv_label_set_recolor(lbl_status, true);
+	if (keep_files)
+		strcat(txt_buf, "#C7EA46 Your files will be backed up and restored!#\n");
+	else if (!part_info.skip_backup)
+		strcat(txt_buf, "#FFDD00 Your files will be wiped!#\n#FFDD00 Use USB UMS to copy them over!#\n");
 
-	if (!part_info.emmc)
-	{
-		s_printf(txt_buf, "#FFDD00 Warning: This will partition the SD Card!#\n\n");
+	strcat(txt_buf, part_info.size[PART_HOS] ? "#FFDD00 Any other partition will be wiped, except for HOS!#" : "#FFDD00 Any other partition will be wiped!#");
 
-		if (part_info.backup_possible)
-		{
-			strcat(txt_buf, "#C7EA46 Your files will be backed up and restored!#\n"
-				"#FFDD00 Any other partition will be wiped!#");
-		}
-		else
-		{
-			strcat(txt_buf, "#FFDD00 Your files will be wiped!#\n"
-				"#FFDD00 Any other partition will be also wiped!#\n"
-				"#FFDD00 Use USB UMS to copy them over!#");
-		}
+	if (part_info.user_mb && !part_info.size[PART_HOS])
+		strcat(txt_buf,
+			"\n\n#FF3C28 HOS will be removed from eMMC! That includes PRODINFO,#\n"
+			"#FF3C28 which only exists for this console!#\n"
+			"#FF3C28 Never do that without a full backup of eMMC!#");
+	else if (part_info.size[PART_HOS] != part_info.user_mb)
+		strcat(txt_buf, "\n\n#FF8000 HOS USER will be formatted! Games and saves will be lost!#");
 
-		lv_label_set_text(lbl_status, txt_buf);
+	if (emmc && boot_drive == DRIVE_EMMC && !part_info.size[PART_FAT])
+		strcat(txt_buf, "\n\n#FF8000 This also removes the boot drive of hekate!#");
 
-		if (part_info.backup_possible)
-			lv_mbox_add_btns(mbox, mbox_btn_map1, _create_mbox_partitioning_option1);
-		else
-			lv_mbox_add_btns(mbox, mbox_btn_map, _create_mbox_partitioning_option0);
-	}
+	if (keep_files || part_info.skip_backup)
+		emu_create_mbox(txt_buf, LV_HOR_RES / 9 * 6, mbox_btn_map2, _create_mbox_partitioning_option1);
 	else
-	{
-		s_printf(txt_buf, "#FFDD00 Warning: This will partition the eMMC!#\n\n"
-						  "#FFDD00 The USER partition will also be formatted!#");
-		lv_label_set_text(lbl_status, txt_buf);
-		lv_mbox_add_btns(mbox, mbox_btn_map1, _create_mbox_partitioning_option1);
-	}
-
-	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
-	lv_obj_set_top(mbox, true);
+		emu_create_mbox(txt_buf, LV_HOR_RES / 9 * 6, mbox_btn_map, _create_mbox_partitioning_option0);
 
 	free(txt_buf);
 
@@ -2199,250 +2096,10 @@ static lv_res_t _create_mbox_partitioning_andr_part()
 }
 
 static lv_res_t _create_mbox_partitioning_next(lv_obj_t *btn) {
-	if (part_info.and_size)
+	if (part_info.size[PART_ANDROID])
 		return _create_mbox_partitioning_andr_part();
 	else
 		return _create_mbox_partitioning_warn();
-}
-
-static void _update_partition_bar()
-{
-	lv_obj_t *h1 = lv_obj_get_parent(part_info.bar_hos);
-
-	// Set widths based on max bar width.
-	u32 total_size = (part_info.total_sct - AU_ALIGN_SECTORS) / SECTORS_PER_GB;
-	u32 bar_hos_size = lv_obj_get_width(h1) * (part_info.hos_size >> 10) / total_size;
-	u32 bar_emu_size = lv_obj_get_width(h1) * (part_info.emu_size >> 10) / total_size;
-	u32 bar_l4t_size = lv_obj_get_width(h1) * (part_info.l4t_size >> 10) / total_size;
-	u32 bar_and_size = lv_obj_get_width(h1) * (part_info.and_size >> 10) / total_size;
-
-	// Update bar widths.
-	lv_obj_set_width(part_info.bar_hos, bar_hos_size);
-	lv_obj_set_width(part_info.bar_emu, bar_emu_size);
-	lv_obj_set_width(part_info.bar_l4t, bar_l4t_size);
-	lv_obj_set_width(part_info.bar_and, bar_and_size);
-
-	// Re-align bars.
-	lv_obj_realign(part_info.bar_emu);
-	lv_obj_realign(part_info.bar_l4t);
-	lv_obj_realign(part_info.bar_and);
-
-	// Set emuMMC blending separator sizes and realign.
-	lv_obj_set_width(part_info.sep_emu, bar_emu_size ? 8 : 0);
-	lv_obj_realign(part_info.sep_emu);
-
-	// Set L4T blending separator sizes and realign.
-	lv_obj_set_width(part_info.sep_l4t, bar_l4t_size ? 8 : 0);
-	lv_obj_realign(part_info.sep_l4t);
-
-	// Set Android blending separator sizes and realign.
-	lv_obj_set_width(part_info.sep_and, bar_and_size ? 8 : 0);
-	lv_obj_realign(part_info.sep_and);
-
-	// Re-align size labels.
-	lv_obj_realign(part_info.lbl_hos);
-	lv_obj_realign(part_info.lbl_emu);
-	lv_obj_realign(part_info.lbl_l4t);
-	lv_obj_realign(part_info.lbl_and);
-	lv_obj_align(part_info.cont_lbl, part_info.bar_hos, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI * 11 - LV_DPI / 2, LV_DPI * 9 / 23);
-}
-
-static lv_res_t _action_slider_emu(lv_obj_t *slider)
-{
-	u32 size;
-	char lbl_text[64];
-	bool prev_emu_double = part_info.emu_double;
-	int slide_val = lv_slider_get_value(slider);
-	u32 max_emmc_size = !part_info.emmc_is_64gb ? EMU_32GB_FULL : EMU_64GB_FULL;
-
-	part_info.emu_double = false;
-
-	// Check that eMMC exists.
-	if (!part_info.emmc_size_mb)
-	{
-		lv_slider_set_value(slider, 0);
-		return LV_RES_OK;
-	}
-
-	// In case of upgraded eMMC, do not allow FULL sizes. Max size is always bigger than official eMMCs.
-	if (max_emmc_size < part_info.emmc_size_mb)
-	{
-		if (slide_val == EMU_SLIDER_1X_FULL)
-		{
-			if (prev_emu_double)
-				slide_val--;
-			else
-				slide_val++;
-			lv_slider_set_value(slider, slide_val);
-		}
-		else if (slide_val == EMU_SLIDER_2X_FULL)
-		{
-			slide_val--;
-			lv_slider_set_value(slider, slide_val);
-		}
-	}
-
-	size  = (slide_val > EMU_SLIDER_1X_MAX ? (slide_val - EMU_SLIDER_1X_MAX) : slide_val) + EMU_SLIDER_OFFSET;
-	size *= 1024;        // Convert to GB.
-	size += EMU_RSVD_MB; // Add reserved size.
-
-	if (slide_val == EMU_SLIDER_MIN)
-		size = 0; // Reset if 0.
-	else if (slide_val >= EMU_SLIDER_2X_MIN)
-	{
-		size *= 2;
-		part_info.emu_double = true;
-	}
-
-	// Handle special cases. 2nd value is for 64GB Aula. Values already include reserved space.
-	if (slide_val == EMU_SLIDER_1X_FULL)
-		size = max_emmc_size;
-	else if (slide_val == EMU_SLIDER_2X_FULL)
-		size = 2 * max_emmc_size;
-
-	// Sanitize sizes based on new HOS size.
-	s32 hos_size = (part_info.total_sct >> 11) - 16 - size - part_info.l4t_size - part_info.and_size;
-	if (hos_size > part_info.hos_min_size)
-	{
-		part_info.emu_size = size;
-		part_info.hos_size = hos_size;
-
-		s_printf(lbl_text, "#96FF00 %4d GiB#", hos_size >> 10);
-		lv_label_set_text(part_info.lbl_hos, lbl_text);
-		lv_bar_set_value(part_info.slider_bar_hos, hos_size >> 10);
-
-		if (!part_info.emu_double)
-		{
-			if (slide_val != EMU_SLIDER_1X_FULL)
-				s_printf(lbl_text, "#FF3C28 %4d GiB#", size >> 10);
-			else
-				s_printf(lbl_text, "#FF3C28 %d FULL#", size >> 10);
-		}
-		else
-			s_printf(lbl_text, "#FFDD00 2x##FF3C28 %d GiB#", size >> 11);
-		lv_label_set_text(part_info.lbl_emu, lbl_text);
-	}
-	else
-	{
-		u32 emu_size = part_info.emu_size;
-
-		if (emu_size == max_emmc_size)
-			emu_size = EMU_SLIDER_1X_FULL;
-		else if (emu_size == 2 * max_emmc_size)
-			emu_size = EMU_SLIDER_2X_FULL;
-		else if (emu_size)
-		{
-			if (prev_emu_double)
-				emu_size /= 2;
-			emu_size -= EMU_RSVD_MB;
-			emu_size /= 1024;
-			emu_size -= EMU_SLIDER_OFFSET;
-
-			if (prev_emu_double)
-				emu_size += EMU_SLIDER_2X_MIN;
-		}
-
-		int new_slider_val = emu_size;
-		part_info.emu_double = prev_emu_double ? true : false;
-
-		lv_slider_set_value(slider, new_slider_val);
-	}
-
-	_update_partition_bar();
-
-	return LV_RES_OK;
-}
-
-static lv_res_t _action_slider_l4t(lv_obj_t *slider)
-{
-	char lbl_text[64];
-
-	u32 size = (u32)lv_slider_get_value(slider) << 10;
-	if (size < 4096)
-		size = 0;
-	else if (size < 8192)
-		size = 8192;
-
-	s32 hos_size = (part_info.total_sct >> 11) - 16 - part_info.emu_size - size - part_info.and_size;
-
-	// Sanitize sizes based on new HOS size.
-	if (hos_size > part_info.hos_min_size)
-	{
-		if (size <= 8192)
-			lv_slider_set_value(slider, size >> 10);
-	}
-	else
-	{
-		size = (part_info.total_sct >> 11) - 16 - part_info.emu_size - part_info.and_size - 2048;
-		hos_size = (part_info.total_sct >> 11) - 16 - part_info.emu_size - part_info.and_size - size;
-		if (hos_size < part_info.hos_min_size || size < 8192)
-		{
-			lv_slider_set_value(slider, part_info.l4t_size >> 10);
-			goto out;
-		}
-		lv_slider_set_value(slider, size >> 10);
-	}
-
-	part_info.l4t_size = size;
-	part_info.hos_size = hos_size;
-
-	s_printf(lbl_text, "#96FF00 %4d GiB#", hos_size >> 10);
-	lv_label_set_text(part_info.lbl_hos, lbl_text);
-	lv_bar_set_value(part_info.slider_bar_hos, hos_size >> 10);
-	s_printf(lbl_text, "#00DDFF %4d GiB#", size >> 10);
-	lv_label_set_text(part_info.lbl_l4t, lbl_text);
-
-	_update_partition_bar();
-
-out:
-	return LV_RES_OK;
-}
-
-static lv_res_t _action_slider_and(lv_obj_t *slider)
-{
-	char lbl_text[64];
-
-	u32 user_size = (u32)lv_slider_get_value(slider) << 10;
-	if (user_size < 2048)
-		user_size = 0;
-	else if (user_size < 4096)
-		user_size = 4096;
-
-	u32 and_size = user_size ? (user_size + AND_SYS_SIZE_MB) : 0;
-	s32 hos_size = (part_info.total_sct >> 11) - 16 - part_info.emu_size - part_info.l4t_size - and_size;
-
-	// Sanitize sizes based on new HOS size.
-	if (hos_size > part_info.hos_min_size)
-	{
-		if (user_size <= 4096)
-			lv_slider_set_value(slider, user_size >> 10);
-	}
-	else
-	{
-		and_size = (part_info.total_sct >> 11) - 16 - part_info.emu_size - part_info.l4t_size - 2048;
-		hos_size = (part_info.total_sct >> 11) - 16 - part_info.emu_size - part_info.l4t_size - and_size;
-		if (hos_size < part_info.hos_min_size || and_size < 8192)
-		{
-			lv_slider_set_value(slider, part_info.and_size >> 10);
-			goto out;
-		}
-		user_size = and_size - AND_SYS_SIZE_MB;
-		lv_slider_set_value(slider, user_size >> 10);
-	}
-
-	part_info.and_size = and_size;
-	part_info.hos_size = hos_size;
-
-	s_printf(lbl_text, "#96FF00 %4d GiB#", hos_size >> 10);
-	lv_label_set_text(part_info.lbl_hos, lbl_text);
-	lv_bar_set_value(part_info.slider_bar_hos, hos_size >> 10);
-	s_printf(lbl_text, "#FF8000 %4d GiB#", user_size >> 10);
-	lv_label_set_text(part_info.lbl_and, lbl_text);
-
-	_update_partition_bar();
-
-out:
-	return LV_RES_OK;
 }
 
 static lv_res_t _mbox_check_files_total_size_option(lv_obj_t *btns, const char *txt)
@@ -2456,87 +2113,122 @@ static lv_res_t _mbox_check_files_total_size_option(lv_obj_t *btns, const char *
 	return LV_RES_INV;
 }
 
+// Gets the sizes in MB of the current partitions and a list of them.
+static bool _get_current_layout(u32 *sizes, char *txt_buf)
+{
+	mbr_t *mbr = zalloc(sizeof(mbr_t));
+	gpt_t *gpt = zalloc(sizeof(gpt_t));
+
+	memset(sizes, 0, sizeof(u32) * PART_TYPES);
+	txt_buf[0] = 0;
+
+	sdmmc_storage_read(part_info.storage, 0, 1, mbr);
+	sdmmc_storage_read(part_info.storage, 1, sizeof(gpt_t) >> 9, gpt);
+
+	const bool has_gpt = mbr_has_gpt(mbr) && !memcmp(&gpt->header.signature, "EFI PART", 8);
+
+	if (has_gpt)
+	{
+		const s32 last_hos_part = _has_hos(gpt) ? HOS_PARTS_NUM - 1 : -1;
+
+		for (u32 i = 0; i < MIN(gpt->header.num_part_ents, 128); i++)
+		{
+			const gpt_entry_t *entry = &gpt->entries[i];
+			const u32 size = entry->lba_end - entry->lba_start + 1;
+			char name[37];
+			gpt_get_name(name, entry);
+
+			u32 type = PART_ANDROID;
+			if ((s32)i <= last_hos_part)
+				type = PART_HOS;
+			else if (!memcmp(name, "emummc", 6))
+				type = PART_EMUMMC;
+			else if (!memcmp(name, "emusd", 5))
+				type = PART_EMUSD;
+			else if (!strcmp(name, "l4t"))
+				type = PART_L4T;
+			else if (!memcmp(entry->type_guid, basic_part_guid, 16))
+				type = PART_FAT;
+
+			sizes[type] += size >> 11;
+			s_printf(txt_buf + strlen(txt_buf), "Part. %02d - Name: %s\n           Start: %08x, Size: %08x\n", i, name, (u32)entry->lba_start, size);
+		}
+	}
+	else
+	{
+		for (u32 i = 0; i < 4; i++)
+		{
+			const mbr_part_t *part = &mbr->partitions[i];
+
+			sizes[part->type == 0xE0 ? PART_EMUMMC : part->type == 0x83 ? PART_L4T : !i ? PART_FAT : PART_FREE] += part->size_sct >> 11;
+			s_printf(txt_buf + strlen(txt_buf), "Part. %d - Type: %02x, Start: %08x, Size: %08x\n", i, part->type, part->start_sct, part->size_sct);
+		}
+	}
+
+	// The rest is not used.
+	const u32 total = part_info.storage->sec_cnt >> 11;
+	sizes[PART_FREE] = 0;
+	u32 used = 0;
+	for (u32 i = 0; i < PART_FREE; i++)
+		used += sizes[i];
+	sizes[PART_FREE] = used < total ? total - used : 0;
+
+	free(mbr);
+	free(gpt);
+
+	return has_gpt;
+}
+
 static void _create_mbox_check_files_total_size()
 {
-	static lv_style_t bar_hos_ind, bar_emu_ind, bar_l4t_ind, bar_and_ind;
-	static lv_style_t sep_emu_bg, sep_l4t_bg, sep_and_bg;
+	const bool emmc = part_info.drive == DRIVE_EMMC;
+	const char *drive_name = emmc ? "eMMC" : "SD card";
 
-	// Set HOS bar style.
-	lv_style_copy(&bar_hos_ind, lv_theme_get_current()->bar.indic);
-	bar_hos_ind.body.main_color = LV_COLOR_HEX(0x96FF00);
-	bar_hos_ind.body.grad_color = bar_hos_ind.body.main_color;
-
-	// Set emuMMC bar style.
-	lv_style_copy(&bar_emu_ind, lv_theme_get_current()->bar.indic);
-	bar_emu_ind.body.main_color = LV_COLOR_HEX(0xFF3C28);
-	bar_emu_ind.body.grad_color = bar_emu_ind.body.main_color;
-
-	// Set L4T bar style.
-	lv_style_copy(&bar_l4t_ind, lv_theme_get_current()->bar.indic);
-	bar_l4t_ind.body.main_color = LV_COLOR_HEX(0x00DDFF);
-	bar_l4t_ind.body.grad_color = bar_l4t_ind.body.main_color;
-
-	// Set GPT bar style.
-	lv_style_copy(&bar_and_ind, lv_theme_get_current()->bar.indic);
-	bar_and_ind.body.main_color = LV_COLOR_HEX(0xC000FF);
-	bar_and_ind.body.grad_color = bar_and_ind.body.main_color;
-
-	// Set separator styles.
-	lv_style_copy(&sep_emu_bg, lv_theme_get_current()->cont);
-	sep_emu_bg.body.main_color = LV_COLOR_HEX(0xFF3C28);
-	sep_emu_bg.body.grad_color = sep_emu_bg.body.main_color;
-	sep_emu_bg.body.radius = 0;
-	lv_style_copy(&sep_l4t_bg, &sep_emu_bg);
-	sep_l4t_bg.body.main_color = LV_COLOR_HEX(0x00DDFF);
-	sep_l4t_bg.body.grad_color = sep_l4t_bg.body.main_color;
-	lv_style_copy(&sep_and_bg, &sep_emu_bg);
-	sep_and_bg.body.main_color = LV_COLOR_HEX(0xC000FF);
-	sep_and_bg.body.grad_color = sep_and_bg.body.main_color;
-
-	char *txt_buf = malloc(SZ_8K);
-
-	lv_obj_t *dark_bg = lv_obj_create(lv_scr_act(), NULL);
-	lv_obj_set_style(dark_bg, &mbox_darken);
-	lv_obj_set_size(dark_bg, LV_HOR_RES, LV_VER_RES);
+	char *txt_buf = malloc(SZ_16K);
+	char *parts_list = malloc(SZ_16K);
+	u32 sizes[PART_TYPES];
 
 	static const char *mbox_btn_map[] = { "\251", "\222OK", "\251", "" };
 	static const char *mbox_btn_map2[] = { "\222Don't Backup", "\222OK", "" };
-	lv_obj_t *mbox = lv_mbox_create(dark_bg, NULL);
-	lv_mbox_set_recolor_text(mbox, true);
-	lv_obj_set_width(mbox, LV_HOR_RES / 9 * 6);
 
-	lv_mbox_set_text(mbox, "Analyzing SD card usage. This might take a while...");
-
-	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
-	lv_obj_set_top(mbox, true);
+	s_printf(txt_buf, "Analyzing %s usage. This might take a while...", drive_name);
+	lv_obj_t *mbox = emu_create_mbox(txt_buf, LV_HOR_RES / 9 * 6, NULL, NULL);
 	manual_system_maintenance(true);
 
-	char *path = malloc(0x1000);
-	u32 total_files = 0;
-	u32 total_size = 0;
-	path[0] = 0;
+	const bool has_gpt = _get_current_layout(sizes, parts_list);
 
 	// Check total size of files.
-	int res = _stat_and_copy_files("sd:", NULL, path, &total_files, &total_size, NULL);
+	u32 total_files = 0;
+	u32 total_size = 0;
+	char *path = malloc(0x1000);
+	path[0] = 0;
+	int res = _stat_and_copy_files(_get_drive_path(), NULL, path, &total_files, &total_size, NULL);
+	free(path);
+
+	// There's nothing to back up without a FAT partition.
+	part_info.skip_backup = res == FR_NO_FILESYSTEM || res == FR_NOT_ENABLED;
 
 	// Not more than 1.2GB.
 	part_info.backup_possible = !res && !(total_size > (RAM_DISK_SZ - SZ_16M)); // Account for alignment.
 
+	// They must also fit into the new partition.
+	if (!part_info.skip_backup && total_size > SZ_512M)
+		part_info.fat_min_mb = 2048;
+
+	const char *other_parts = emmc ? "#FFDD00 Any other partition will be wiped, except for HOS!#" : "#FFDD00 Any other partitions will be wiped!#";
 	if (part_info.backup_possible)
-	{
 		s_printf(txt_buf,
-			"#96FF00 The SD Card files will be backed up automatically!#\n"
-			"#FFDD00 Any other partition will be wiped!#\n"
-			"#00DDFF Total files:# %d, #00DDFF Total size:# %d MiB", total_files, total_size >> 20);
-		lv_mbox_set_text(mbox, txt_buf);
-	}
+			"#96FF00 The %s files will be backed up automatically!#\n%s\n"
+			"#00DDFF Total files:# %d, #00DDFF Total size:# %d MiB",
+			drive_name, other_parts, total_files, total_size >> 20);
+	else if (part_info.skip_backup)
+		s_printf(txt_buf, "#96FF00 There are no %s files to back up!#\n%s", drive_name, other_parts);
 	else
-	{
-		lv_mbox_set_text(mbox,
-			"#FFDD00 The SD Card cannot be backed up automatically!#\n"
-			"#FFDD00 Any other partition will be also wiped!#\n\n"
-			"You will be asked to back up your files later via UMS.");
-	}
+		s_printf(txt_buf,
+			"#FFDD00 The %s files cannot be backed up automatically!#\n%s\n\n"
+			"You will be asked to back up your files later via UMS.",
+			drive_name, other_parts);
+	lv_mbox_set_text(mbox, txt_buf);
 
 	// Create container to keep content inside.
 	lv_obj_t *h1 = lv_cont_create(mbox, NULL);
@@ -2546,88 +2238,21 @@ static void _create_mbox_check_files_total_size()
 
 	lv_obj_t *lbl_part = lv_label_create(h1, NULL);
 	lv_label_set_recolor(lbl_part, true);
-	lv_label_set_text(lbl_part, "#00DDFF Current MBR partition layout:#");
+	s_printf(txt_buf, "#00DDFF Current %s partition layout:#", has_gpt ? "GPT" : "MBR");
+	lv_label_set_text(lbl_part, txt_buf);
 
-	// Read current MBR.
-	mbr_t mbr = { 0 };
-	sdmmc_storage_read(&sd_storage, 0, 1, &mbr);
-
-	// Calculate MBR partitions size.
-	total_size = (sd_storage.sec_cnt - AU_ALIGN_SECTORS) / SECTORS_PER_GB;
-	u32 bar_hos_size = lv_obj_get_width(h1) * (mbr.partitions[0].size_sct / SECTORS_PER_GB) / total_size;
-	u32 bar_emu_size = 0;
-	for (u32 i = 1; i < 4; i++)
-		if (mbr.partitions[i].type == 0xE0)
-			bar_emu_size += mbr.partitions[i].size_sct;
-	bar_emu_size = lv_obj_get_width(h1) * (bar_emu_size / SECTORS_PER_GB) / total_size;
-
-	u32 bar_l4t_size = 0;
-	for (u32 i = 1; i < 4; i++)
-		if (mbr.partitions[i].type == 0x83)
-			bar_l4t_size += mbr.partitions[i].size_sct;
-	bar_l4t_size = lv_obj_get_width(h1) * (bar_l4t_size / SECTORS_PER_GB) / total_size;
-
-	u32 bar_and_size = lv_obj_get_width(h1) - bar_hos_size - bar_emu_size - bar_l4t_size;
-
-	// Create HOS bar.
-	lv_obj_t *bar_mbr_hos = lv_bar_create(h1, NULL);
-	lv_obj_set_size(bar_mbr_hos, bar_hos_size, LV_DPI / 3);
-	lv_bar_set_range(bar_mbr_hos, 0, 1);
-	lv_bar_set_value(bar_mbr_hos, 1);
-	lv_bar_set_style(bar_mbr_hos, LV_BAR_STYLE_INDIC, &bar_hos_ind);
-	lv_obj_align(bar_mbr_hos, lbl_part, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 6);
-
-	// Create emuMMC bar.
-	lv_obj_t *bar_mbr_emu = lv_bar_create(h1, bar_mbr_hos);
-	lv_obj_set_size(bar_mbr_emu, bar_emu_size, LV_DPI / 3);
-	lv_bar_set_style(bar_mbr_emu, LV_BAR_STYLE_INDIC, &bar_emu_ind);
-	lv_obj_align(bar_mbr_emu, bar_mbr_hos, LV_ALIGN_OUT_RIGHT_MID, 0, 0);
-
-	// Create L4T bar.
-	lv_obj_t *bar_mbr_l4t = lv_bar_create(h1, bar_mbr_hos);
-	lv_obj_set_size(bar_mbr_l4t, bar_l4t_size, LV_DPI / 3);
-	lv_bar_set_style(bar_mbr_l4t, LV_BAR_STYLE_INDIC, &bar_l4t_ind);
-	lv_obj_align(bar_mbr_l4t, bar_mbr_emu, LV_ALIGN_OUT_RIGHT_MID, 0, 0);
-
-	// Create GPT bar.
-	lv_obj_t *bar_mbr_gpt = lv_bar_create(h1, bar_mbr_hos);
-	lv_obj_set_size(bar_mbr_gpt, bar_and_size > 1 ? bar_and_size : 0, LV_DPI / 3);
-	lv_bar_set_style(bar_mbr_gpt, LV_BAR_STYLE_INDIC, &bar_and_ind);
-	lv_obj_align(bar_mbr_gpt, bar_mbr_l4t, LV_ALIGN_OUT_RIGHT_MID, 0, 0);
-
-	// Create emuMMC separator.
-	lv_obj_t *sep_mbr_emu = lv_cont_create(h1, NULL);
-	lv_obj_set_size(sep_mbr_emu, bar_emu_size ? 8 : 0, LV_DPI / 3);
-	lv_obj_set_style(sep_mbr_emu, &sep_emu_bg);
-	lv_obj_align(sep_mbr_emu, bar_mbr_hos, LV_ALIGN_OUT_RIGHT_MID, -4, 0);
-
-	// Create L4T separator.
-	lv_obj_t *sep_mbr_l4t = lv_cont_create(h1, sep_mbr_emu);
-	lv_obj_set_size(sep_mbr_l4t, bar_l4t_size ? 8 : 0, LV_DPI / 3);
-	lv_obj_set_style(sep_mbr_l4t, &sep_l4t_bg);
-	lv_obj_align(sep_mbr_l4t, bar_mbr_emu, LV_ALIGN_OUT_RIGHT_MID, -4, 0);
-
-	// Create GPT separator.
-	lv_obj_t *sep_mbr_gpt = lv_cont_create(h1, sep_mbr_emu);
-	lv_obj_set_size(sep_mbr_gpt, bar_and_size ? (bar_and_size > 1 ? 8 : 0) : 0, LV_DPI / 3);
-	lv_obj_set_style(sep_mbr_gpt, &sep_and_bg);
-	lv_obj_align(sep_mbr_gpt, bar_mbr_l4t, LV_ALIGN_OUT_RIGHT_MID, -4, 0);
+	lv_obj_t *bars[PART_TYPES], *seps[PART_TYPES];
+	_create_layout_bar(h1, lbl_part, sizes, bars, seps, LV_DPI / 3);
 
 	// Print partition table info.
-	s_printf(txt_buf,
-		"Partition 0 - Type: %02x, Start: %08x, Size: %08x\n"
-		"Partition 1 - Type: %02x, Start: %08x, Size: %08x\n"
-		"Partition 2 - Type: %02x, Start: %08x, Size: %08x\n"
-		"Partition 3 - Type: %02x, Start: %08x, Size: %08x",
-		mbr.partitions[0].type, mbr.partitions[0].start_sct, mbr.partitions[0].size_sct,
-		mbr.partitions[1].type, mbr.partitions[1].start_sct, mbr.partitions[1].size_sct,
-		mbr.partitions[2].type, mbr.partitions[2].start_sct, mbr.partitions[2].size_sct,
-		mbr.partitions[3].type, mbr.partitions[3].start_sct, mbr.partitions[3].size_sct);
-
-	lv_obj_t *lbl_table = lv_label_create(h1, NULL);
-	lv_label_set_style(lbl_table, &monospace_text);
-	lv_label_set_text(lbl_table, txt_buf);
-	lv_obj_align(lbl_table, h1, LV_ALIGN_IN_TOP_MID, 0, LV_DPI);
+	lv_obj_t *ta_table = lv_ta_create(h1, NULL);
+	lv_ta_set_cursor_type(ta_table, LV_CURSOR_NONE);
+	lv_ta_set_text_align(ta_table, LV_LABEL_ALIGN_LEFT);
+	lv_ta_set_sb_mode(ta_table, LV_SB_MODE_AUTO);
+	lv_ta_set_style(ta_table, LV_TA_STYLE_BG, &monospace_text);
+	lv_obj_set_size(ta_table, lv_obj_get_width(h1), lv_obj_get_width(h1) * 2 / 7);
+	lv_ta_set_text(ta_table, parts_list);
+	lv_obj_align(ta_table, h1, LV_ALIGN_IN_TOP_MID, 0, LV_DPI);
 
 	if (!part_info.backup_possible)
 		lv_mbox_add_btns(mbox, mbox_btn_map, nyx_mbox_action);
@@ -2636,8 +2261,8 @@ static void _create_mbox_check_files_total_size()
 
 	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
 
+	free(parts_list);
 	free(txt_buf);
-	free(path);
 }
 
 static lv_res_t _action_fix_mbr_gpt(lv_obj_t *btn)
@@ -2740,14 +2365,14 @@ static lv_res_t _action_fix_mbr_gpt(lv_obj_t *btn)
 	LIST_FOREACH_ENTRY(emmc_part_t, part, &gpt_parsed, link)
 	{
 		// FatFS simple GPT found a fat partition, set it.
-		if (sd_fs.part_type && !part->index)
+		if (sd_fs.part_type && part->lba_start == sd_fs.volbase)
 		{
 			mbr[1].partitions[0].type = sd_fs.fs_type == FS_EXFAT ? 0x7 : 0xC;
 			mbr[1].partitions[0].start_sct = part->lba_start;
 			mbr[1].partitions[0].size_sct  = part->lba_end - part->lba_start + 1;
 		}
 
-		// FatFS simple GPT didn't find a fat partition as the first one.
+		// FatFS simple GPT didn't find a fat partition.
 		if (!sd_fs.part_type && !found_hos_data && !strcmp(part->name, "hos_data"))
 		{
 			mbr[1].partitions[0].type = 0xC;
@@ -2971,73 +2596,93 @@ out:
 	return LV_RES_OK;
 }
 
-lv_res_t create_window_partition_manager(bool emmc)
+static void _create_slider(lv_obj_t *parent, u32 type, lv_obj_t *lbl_type, u32 max_gb)
 {
-	lv_obj_t *win;
+	static lv_style_t style_bg[PART_SLIDERS], style_ind[PART_SLIDERS], style_knob[PART_SLIDERS];
 
-	if (!emmc)
+	lv_style_copy(&style_bg[type], lv_theme_get_current()->bar.bg);
+	style_bg[type].body.main_color = LV_COLOR_HEX(part_types[type].color_bg);
+	style_bg[type].body.grad_color = style_bg[type].body.main_color;
+	lv_style_copy(&style_ind[type], lv_theme_get_current()->bar.indic);
+	style_ind[type].body.main_color = LV_COLOR_HEX(part_types[type].color);
+	style_ind[type].body.grad_color = style_ind[type].body.main_color;
+	lv_style_copy(&style_knob[type], lv_theme_get_current()->slider.knob);
+	style_knob[type].body.main_color = LV_COLOR_HEX(part_types[type].color_knob);
+	style_knob[type].body.grad_color = style_knob[type].body.main_color;
+
+	// On SD, the FAT partition can't be changed.
+	lv_obj_t *slider;
+	if (type == PART_FAT && part_info.drive == DRIVE_SD)
 	{
-		win = nyx_create_standard_window(SYMBOL_SD" SD Partition Manager", NULL);
-		lv_win_add_btn(win, NULL, SYMBOL_MODULES_ALT" Fix Hybrid MBR/GPT", _action_fix_mbr_gpt);
+		slider = lv_bar_create(parent, NULL);
+		lv_obj_set_size(slider, LV_DPI * 7, LV_DPI * 3 / 17);
+		lv_bar_set_range(slider, 0, max_gb);
+		lv_bar_set_style(slider, LV_BAR_STYLE_BG, &style_bg[type]);
+		lv_bar_set_style(slider, LV_BAR_STYLE_INDIC, &style_ind[type]);
 	}
 	else
-		win = nyx_create_standard_window(SYMBOL_CHIP" eMMC Partition Manager", NULL);
+	{
+		slider = lv_slider_create(parent, NULL);
+		lv_obj_set_size(slider, LV_DPI * 7, LV_DPI / 3);
+		lv_slider_set_range(slider, 0, part_types[type].can_double ? max_gb * 2 : max_gb);
+		lv_slider_set_style(slider, LV_SLIDER_STYLE_BG, &style_bg[type]);
+		lv_slider_set_style(slider, LV_SLIDER_STYLE_INDIC, &style_ind[type]);
+		lv_slider_set_style(slider, LV_SLIDER_STYLE_KNOB, &style_knob[type]);
+		lv_slider_set_action(slider, _action_slider);
+	}
+	lv_obj_align(slider, lbl_type, LV_ALIGN_IN_LEFT_MID, LV_DPI * 3, 0);
+	part_info.slider[type] = slider;
 
-	static lv_style_t bar_hos_bg, bar_emu_bg, bar_l4t_bg, bar_and_bg;
-	static lv_style_t bar_hos_ind, bar_emu_ind, bar_l4t_ind, bar_and_ind;
-	static lv_style_t bar_emu_btn, bar_l4t_btn, bar_and_btn;
-	static lv_style_t sep_emu_bg, sep_l4t_bg, sep_and_bg;
+	lv_obj_t *lbl_size = lv_label_create(parent, NULL);
+	lv_label_set_recolor(lbl_size, true);
+	lv_label_set_text(lbl_size, "0 GiB");
+	lv_obj_align(lbl_size, slider, LV_ALIGN_OUT_RIGHT_MID, LV_DPI * 4 / 7, 0);
+	part_info.lbl[type] = lbl_size;
+}
 
-	// Set HOS bar styles.
-	lv_style_copy(&bar_hos_bg, lv_theme_get_current()->bar.bg);
-	bar_hos_bg.body.main_color = LV_COLOR_HEX(0x4A8000);
-	bar_hos_bg.body.grad_color = bar_hos_bg.body.main_color;
-	lv_style_copy(&bar_hos_ind, lv_theme_get_current()->bar.indic);
-	bar_hos_ind.body.main_color = LV_COLOR_HEX(0x96FF00);
-	bar_hos_ind.body.grad_color = bar_hos_ind.body.main_color;
+static void _init_partition_info(u8 drive, u32 emmc_size_mb)
+{
+	memset(&part_info, 0, sizeof(partition_ctxt_t));
 
-	// Set eMUMMC bar styles.
-	lv_style_copy(&bar_emu_bg, lv_theme_get_current()->bar.bg);
-	bar_emu_bg.body.main_color = LV_COLOR_HEX(0x940F00);
-	bar_emu_bg.body.grad_color = bar_emu_bg.body.main_color;
-	lv_style_copy(&bar_emu_ind, lv_theme_get_current()->bar.indic);
-	bar_emu_ind.body.main_color = LV_COLOR_HEX(0xFF3C28);
-	bar_emu_ind.body.grad_color = bar_emu_ind.body.main_color;
-	lv_style_copy(&bar_emu_btn, lv_theme_get_current()->slider.knob);
-	bar_emu_btn.body.main_color = LV_COLOR_HEX(0xB31200);
-	bar_emu_btn.body.grad_color = bar_emu_btn.body.main_color;
-	lv_style_copy(&sep_emu_bg, lv_theme_get_current()->cont);
-	sep_emu_bg.body.main_color = LV_COLOR_HEX(0xFF3C28);
-	sep_emu_bg.body.grad_color = sep_emu_bg.body.main_color;
-	sep_emu_bg.body.radius = 0;
+	part_info.drive      = drive;
+	part_info.storage    = emu_drive_storage(drive);
+	part_info.fat_min_mb = drive == DRIVE_SD ? 2048 : 1024;
 
-	// Set L4T bar styles.
-	lv_style_copy(&bar_l4t_bg, lv_theme_get_current()->bar.bg);
-	bar_l4t_bg.body.main_color = LV_COLOR_HEX(0x006E80);
-	bar_l4t_bg.body.grad_color = bar_l4t_bg.body.main_color;
-	lv_style_copy(&bar_l4t_ind, lv_theme_get_current()->bar.indic);
-	bar_l4t_ind.body.main_color = LV_COLOR_HEX(0x00DDFF);
-	bar_l4t_ind.body.grad_color = bar_l4t_ind.body.main_color;
-	lv_style_copy(&bar_l4t_btn, lv_theme_get_current()->slider.knob);
-	bar_l4t_btn.body.main_color = LV_COLOR_HEX(0x00B1CC);
-	bar_l4t_btn.body.grad_color = bar_l4t_btn.body.main_color;
-	lv_style_copy(&sep_l4t_bg, &sep_emu_bg);
-	sep_l4t_bg.body.main_color = LV_COLOR_HEX(0x00DDFF);
-	sep_l4t_bg.body.grad_color = sep_l4t_bg.body.main_color;
+	// Reserve 1MB for the backup GPT.
+	part_info.end_mb = ALIGN_DOWN(part_info.storage->sec_cnt - 0x800, AU_ALIGN_SECTORS) >> 11;
 
-	// Set Android bar styles.
-	lv_style_copy(&bar_and_bg, lv_theme_get_current()->bar.bg);
-	bar_and_bg.body.main_color = LV_COLOR_HEX(0x804000);
-	bar_and_bg.body.grad_color = bar_and_bg.body.main_color;
-	lv_style_copy(&bar_and_ind, lv_theme_get_current()->bar.indic);
-	bar_and_ind.body.main_color = LV_COLOR_HEX(0xFF8000);
-	bar_and_ind.body.grad_color = bar_and_ind.body.main_color;
-	lv_style_copy(&bar_and_btn, lv_theme_get_current()->slider.knob);
-	bar_and_btn.body.main_color = LV_COLOR_HEX(0xCC6600);
-	bar_and_btn.body.grad_color = bar_and_btn.body.main_color;
-	lv_style_copy(&sep_and_bg, &sep_emu_bg);
-	sep_and_bg.body.main_color = LV_COLOR_HEX(0xFF8000);
-	sep_and_bg.body.grad_color = sep_and_bg.body.main_color;
+	// For a full emuMMC. That's 29856MB for 32GB (29820MB) and 59680MB for 64GB (59640MB).
+	part_info.emummc_full_mb = emmc_size_mb ? ALIGN(emmc_size_mb, AU_ALIGN_MB) + 32 : 0;
+
+	// The initial layout is only FAT on SD and only HOS on eMMC.
+	if (drive == DRIVE_SD)
+		part_info.size[PART_FAT] = part_info.fat_min_mb;
+	else
+	{
+		gpt_t *gpt = zalloc(sizeof(gpt_t));
+		sdmmc_storage_read(part_info.storage, 1, sizeof(gpt_t) >> 9, gpt);
+		if (!memcmp(&gpt->header.signature, "EFI PART", 8) && _has_hos(gpt))
+		{
+			const gpt_entry_t *user = &gpt->entries[HOS_PARTS_NUM - 1];
+
+			part_info.user_start   = user->lba_start;
+			part_info.user_sectors = user->lba_end - user->lba_start + 1;
+			part_info.user_mb      = part_info.user_sectors >> 11;
+		}
+		free(gpt);
+	}
+
+	_set_size(PART_HOS, part_info.user_mb);
+}
+
+static lv_res_t create_window_partition_manager(u8 drive)
+{
+	const bool emmc = drive == DRIVE_EMMC;
+
+	lv_obj_t *win = nyx_create_standard_window(emmc ? SYMBOL_CHIP"  eMMC Partition Manager" : SYMBOL_SD"  SD Partition Manager", NULL);
+
+	if (!emmc)
+		lv_win_add_btn(win, NULL, SYMBOL_MODULES_ALT" Fix Hybrid MBR/GPT", _action_fix_mbr_gpt);
 
 	lv_obj_t *sep = lv_label_create(win, NULL);
 	lv_label_set_static_text(sep, "");
@@ -3047,293 +2692,109 @@ lv_res_t create_window_partition_manager(bool emmc)
 	lv_obj_t *h1 = lv_cont_create(win, NULL);
 	lv_obj_set_size(h1, LV_HOR_RES - (LV_DPI * 8 / 10), LV_VER_RES - LV_DPI);
 
-	u32 emmc_size = 0;
-	if (!emmc)
-	{
-		if (sd_mount())
-		{
-			lv_obj_t *lbl = lv_label_create(h1, NULL);
-			lv_label_set_recolor(lbl, true);
-			lv_label_set_text(lbl, "#FFDD00 Failed to init SD!#");
-			return LV_RES_OK;
-		}
+	// eMMC size is also needed for the size of a full emuMMC. The drive doesn't need to have a FAT partition.
+	const bool emmc_failed = emmc_initialize(false);
+	const u32  emmc_size   = emmc_failed ? 0 : emmc_storage.sec_cnt >> 11;
+	emu_drive_mount(drive);
 
-		if (!emmc_initialize(false))
-		{
-			emmc_set_partition(EMMC_GPP);
-			emmc_size = emmc_storage.sec_cnt >> 11;
-			emmc_end();
-		}
-	}
-	else
+	if (emmc ? emmc_failed : !sd_get_card_initialized())
 	{
-		if (emmc_initialize(false))
-		{
-			lv_obj_t *lbl = lv_label_create(h1, NULL);
-			lv_label_set_recolor(lbl, true);
-			lv_label_set_text(lbl, "#FFDD00 Failed to init eMMC!#");
-			return LV_RES_OK;
-		}
-		emmc_set_partition(EMMC_GPP);
+		lv_obj_t *lbl = lv_label_create(h1, NULL);
+		lv_label_set_recolor(lbl, true);
+		lv_label_set_text(lbl, emmc ? "#FFDD00 Failed to init eMMC!#" : "#FFDD00 Failed to init SD!#");
+		emmc_end();
+
+		return LV_RES_OK;
 	}
 
-	memset(&part_info, 0, sizeof(partition_ctxt_t));
-	if (!emmc)
-		_create_mbox_check_files_total_size();
+	_init_partition_info(drive, emmc_size);
 
-	char *txt_buf = malloc(SZ_8K);
-
-	part_info.emmc      = emmc;
-	part_info.storage   = !emmc ? &sd_storage : &emmc_storage;
-	part_info.total_sct = part_info.storage->sec_cnt;
-	if (emmc)
-		part_info.total_sct -= HOS_USER_SECTOR; // Reserved HOS partitions.
-
-	// Align down total size to ensure alignment of all partitions after HOS one.
-	part_info.alignment  = part_info.total_sct - ALIGN_DOWN(part_info.total_sct, AU_ALIGN_SECTORS);
-	part_info.total_sct -= part_info.alignment;
-
-	u32 extra_sct = AU_ALIGN_SECTORS + 0x400000; // Reserved 16MB alignment for FAT partition + 2GB.
-
-	// Set initial HOS partition size, so the correct cluster size can be selected.
-	part_info.hos_size = (part_info.total_sct >> 11) - 16; // Important if there's no slider change.
-
-	// Check if eMMC should be 64GB (Aula).
-	part_info.emmc_is_64gb = fuse_read_hw_type() == FUSE_NX_HW_TYPE_AULA;
-
-	// Set actual eMMC size.
-	part_info.emmc_size_mb = emmc_size;
-
-	// Set HOS FAT or USER minimum size.
-	part_info.hos_min_size = !emmc? HOS_FAT_MIN_SIZE_MB : HOS_USER_MIN_SIZE_MB;
-
-	// Read current MBR.
-	mbr_t mbr = { 0 };
-	sdmmc_storage_read(part_info.storage, 0, 1, &mbr);
-
-	u32 bar_hos_size = lv_obj_get_width(h1);
-	u32 bar_emu_size = 0;
-	u32 bar_l4t_size = 0;
-	u32 bar_and_size = 0;
+	// Check files and show the current layout.
+	_create_mbox_check_files_total_size();
 
 	lv_obj_t *lbl = lv_label_create(h1, NULL);
 	lv_label_set_recolor(lbl, true);
 	lv_label_set_text(lbl, "Choose #FFDD00 new# partition layout:");
 
 	// Create disk layout blocks.
-	// HOS partition block.
-	lv_obj_t *bar_hos = lv_bar_create(h1, NULL);
-	lv_obj_set_size(bar_hos, bar_hos_size, LV_DPI / 2);
-	lv_bar_set_range(bar_hos, 0, 1);
-	lv_bar_set_value(bar_hos, 1);
-	lv_bar_set_style(bar_hos, LV_BAR_STYLE_INDIC, &bar_hos_ind);
-	lv_obj_align(bar_hos, lbl, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 6);
-	part_info.bar_hos = bar_hos;
+	_create_layout_bar(h1, lbl, part_info.size, part_info.bar, part_info.sep, LV_DPI / 2);
 
-	// emuMMC partition block.
-	lv_obj_t *bar_emu = lv_bar_create(h1, bar_hos);
-	lv_obj_set_size(bar_emu, bar_emu_size, LV_DPI / 2);
-	lv_bar_set_style(bar_emu, LV_BAR_STYLE_INDIC, &bar_emu_ind);
-	lv_obj_align(bar_emu, bar_hos, LV_ALIGN_OUT_RIGHT_MID, 0, 0);
-	part_info.bar_emu = bar_emu;
-
-	// L4T partition block.
-	lv_obj_t *bar_l4t = lv_bar_create(h1, bar_hos);
-	lv_obj_set_size(bar_l4t, bar_l4t_size, LV_DPI / 2);
-	lv_bar_set_style(bar_l4t, LV_BAR_STYLE_INDIC, &bar_l4t_ind);
-	lv_obj_align(bar_l4t, bar_emu, LV_ALIGN_OUT_RIGHT_MID, 0, 0);
-	part_info.bar_l4t = bar_l4t;
-
-	// Android partition block.
-	lv_obj_t *bar_and = lv_bar_create(h1, bar_hos);
-	lv_obj_set_size(bar_and, bar_and_size, LV_DPI / 2);
-	lv_bar_set_style(bar_and, LV_BAR_STYLE_INDIC, &bar_and_ind);
-	lv_obj_align(bar_and, bar_l4t, LV_ALIGN_OUT_RIGHT_MID, 0, 0);
-	part_info.bar_and = bar_and;
-
-	// HOS partition block.
-	lv_obj_t *sep_emu = lv_cont_create(h1, NULL);
-	lv_cont_set_fit(sep_emu, false, false);
-	lv_obj_set_size(sep_emu, 0, LV_DPI / 2); // 8.
-	lv_obj_set_style(sep_emu, &sep_emu_bg);
-	lv_obj_align(sep_emu, bar_hos, LV_ALIGN_OUT_RIGHT_MID, -4, 0);
-	part_info.sep_emu = sep_emu;
-
-	// Create disk layout blending separators.
-	lv_obj_t *sep_l4t = lv_cont_create(h1, sep_emu);
-	lv_obj_set_style(sep_l4t, &sep_l4t_bg);
-	lv_obj_align(sep_l4t, bar_emu, LV_ALIGN_OUT_RIGHT_MID, -4, 0);
-	part_info.sep_l4t = sep_l4t;
-
-	lv_obj_t *sep_and = lv_cont_create(h1, sep_emu);
-	lv_obj_set_style(sep_and, &sep_and_bg);
-	lv_obj_align(sep_and, bar_l4t, LV_ALIGN_OUT_RIGHT_MID, -4, 0);
-	part_info.sep_and = sep_and;
-
-	// Create slider type labels.
-	lv_obj_t *cont_lbl_hos = lv_cont_create(h1, NULL);
-	lv_cont_set_fit(cont_lbl_hos, false, true);
-	lv_obj_set_width(cont_lbl_hos, LV_DPI * 17 / 7);
-	lv_obj_t *lbl_hos = lv_label_create(cont_lbl_hos, NULL);
-	lv_label_set_recolor(lbl_hos, true);
-	lv_label_set_static_text(lbl_hos, !emmc ? "#96FF00 "SYMBOL_DOT" HOS (FAT32):#" :
-											  "#96FF00 "SYMBOL_DOT" eMMC (USER):#");
-	lv_obj_align(lbl_hos, bar_hos, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 2);
-
-	lv_obj_t *lbl_emu = lbl_hos;
-	if (!emmc)
+	// Create sliders. On SD, 2GB are reserved for the FAT partition.
+	const u32 max_gb = (part_info.end_mb - AU_ALIGN_MB - (emmc ? 0 : part_info.fat_min_mb)) >> 10;
+	lv_obj_t *lbl_prev = NULL;
+	for (u32 i = 0; i < PART_SLIDERS; i++)
 	{
-		lbl_emu = lv_label_create(h1, lbl_hos);
-		lv_label_set_static_text(lbl_emu, "#FF3C28 "SYMBOL_DOT" emuMMC (RAW):#");
-		lv_obj_align(lbl_emu, lbl_hos, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3);
+		char txt_buf[64];
+		lv_obj_t *lbl_type = lv_label_create(h1, NULL);
+		lv_label_set_recolor(lbl_type, true);
+		s_printf(txt_buf, "#%06X "SYMBOL_DOT" %s:#", part_types[i].color, part_types[i].label);
+		lv_label_set_text(lbl_type, txt_buf);
+
+		// The first one can be hidden, so there's more space without it.
+		const lv_coord_t gap = (lv_obj_get_height(lbl_type) + LV_DPI / 3) / (part_info.user_mb ? 3 : 4);
+		if (!lbl_prev)
+			lv_obj_align(lbl_type, part_info.bar[0], LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 2);
+		else
+			lv_obj_align(lbl_type, lbl_prev, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3 - gap);
+
+		u32 slider_max = max_gb;
+		if (i == PART_ANDROID)
+			slider_max -= MIN(slider_max, AND_SYS_SIZE_MB >> 10);
+		else if (i == PART_HOS && part_info.user_mb)
+			slider_max = MAX(part_info.end_mb - (part_info.user_start >> 11), part_info.user_mb) >> 10;
+		_create_slider(h1, i, lbl_type, slider_max);
+
+		if (i == PART_HOS && !part_info.user_mb)
+		{
+			lv_obj_set_hidden(lbl_type, true);
+			lv_obj_set_hidden(part_info.slider[i], true);
+			lv_obj_set_hidden(part_info.lbl[i], true);
+		}
+		else
+			lbl_prev = lbl_type;
 	}
-
-	lv_obj_t *lbl_l4t = lv_label_create(h1, lbl_hos);
-	lv_label_set_static_text(lbl_l4t, "#00DDFF "SYMBOL_DOT" Linux (EXT4):#");
-	lv_obj_align(lbl_l4t, lbl_emu, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3);
-
-	lv_obj_t *lbl_and = lv_label_create(h1, lbl_hos);
-	lv_label_set_static_text(lbl_and, "#FF8000 "SYMBOL_DOT" Android (USER):#");
-	lv_obj_align(lbl_and, lbl_l4t, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3);
-
-	// Create HOS size slider. Non-interactive.
-	lv_obj_t *slider_bar_hos = lv_bar_create(h1, NULL);
-	lv_obj_set_size(slider_bar_hos, LV_DPI * 7, LV_DPI * 3 / 17);
-	lv_bar_set_range(slider_bar_hos, 0, (part_info.total_sct - AU_ALIGN_SECTORS) / SECTORS_PER_GB);
-	lv_bar_set_value(slider_bar_hos, (part_info.total_sct - AU_ALIGN_SECTORS) / SECTORS_PER_GB);
-	lv_bar_set_style(slider_bar_hos, LV_SLIDER_STYLE_BG, &bar_hos_bg);
-	lv_bar_set_style(slider_bar_hos, LV_SLIDER_STYLE_INDIC, &bar_hos_ind);
-	lv_obj_align(slider_bar_hos, cont_lbl_hos, LV_ALIGN_OUT_RIGHT_MID, LV_DPI, 0);
-	part_info.slider_bar_hos = slider_bar_hos;
-
-	lv_obj_t *slider_emu = slider_bar_hos;
-	if (!emmc)
-	{
-		// Create emuMMC size slider.
-		slider_emu = lv_slider_create(h1, NULL);
-		lv_obj_set_size(slider_emu, LV_DPI * 7, LV_DPI / 3);
-		lv_slider_set_range(slider_emu, EMU_SLIDER_MIN, EMU_SLIDER_MAX);
-		lv_slider_set_value(slider_emu, EMU_SLIDER_MIN);
-		lv_slider_set_style(slider_emu, LV_SLIDER_STYLE_BG, &bar_emu_bg);
-		lv_slider_set_style(slider_emu, LV_SLIDER_STYLE_INDIC, &bar_emu_ind);
-		lv_slider_set_style(slider_emu, LV_SLIDER_STYLE_KNOB, &bar_emu_btn);
-		lv_obj_align(slider_emu, slider_bar_hos, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3 + 5);
-		lv_slider_set_action(slider_emu, _action_slider_emu);
-	}
-
-	// Create L4T size slider.
-	lv_obj_t *slider_l4t = lv_slider_create(h1, NULL);
-	lv_obj_set_size(slider_l4t, LV_DPI * 7, LV_DPI / 3);
-	lv_slider_set_range(slider_l4t, 0, (part_info.total_sct - extra_sct) / SECTORS_PER_GB);
-	lv_slider_set_value(slider_l4t, 0);
-	lv_slider_set_style(slider_l4t, LV_SLIDER_STYLE_BG, &bar_l4t_bg);
-	lv_slider_set_style(slider_l4t, LV_SLIDER_STYLE_INDIC, &bar_l4t_ind);
-	lv_slider_set_style(slider_l4t, LV_SLIDER_STYLE_KNOB, &bar_l4t_btn);
-	lv_obj_align(slider_l4t, slider_emu, LV_ALIGN_OUT_BOTTOM_LEFT, 0, !emmc ? (LV_DPI / 3 - 3) : (LV_DPI / 3 + 5));
-	lv_slider_set_action(slider_l4t, _action_slider_l4t);
-
-	// Create Android size slider.
-	lv_obj_t *slider_and = lv_slider_create(h1, NULL);
-	lv_obj_set_size(slider_and, LV_DPI * 7, LV_DPI / 3);
-	lv_slider_set_range(slider_and, 0, (part_info.total_sct - extra_sct) / SECTORS_PER_GB - (AND_SYS_SIZE_MB / 1024)); // Subtract android reserved size.
-	lv_slider_set_value(slider_and, 0);
-	lv_slider_set_style(slider_and, LV_SLIDER_STYLE_BG, &bar_and_bg);
-	lv_slider_set_style(slider_and, LV_SLIDER_STYLE_INDIC, &bar_and_ind);
-	lv_slider_set_style(slider_and, LV_SLIDER_STYLE_KNOB, &bar_and_btn);
-	lv_obj_align(slider_and, slider_l4t, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3 - 3);
-	lv_slider_set_action(slider_and, _action_slider_and);
-
-	// Create container for the labels.
-	lv_obj_t *cont_lbl = lv_cont_create(h1, NULL);
-	lv_cont_set_fit(cont_lbl, false, true);
-	lv_obj_set_width(cont_lbl, LV_DPI * 3 / 2);
-	part_info.cont_lbl = cont_lbl;
-
-	// Create HOS size label.
-	lv_obj_t *lbl_sl_hos = lv_label_create(cont_lbl, NULL);
-	lv_label_set_recolor(lbl_sl_hos, true);
-	lv_label_set_align(lbl_sl_hos, LV_LABEL_ALIGN_RIGHT);
-	s_printf(txt_buf, "#96FF00 %4d GiB#", (part_info.total_sct - AU_ALIGN_SECTORS) >> 11 >> 10);
-	lv_label_set_text(lbl_sl_hos, txt_buf);
-	lv_obj_align(lbl_sl_hos, cont_lbl, LV_ALIGN_IN_TOP_RIGHT, 0, 0);
-	part_info.lbl_hos = lbl_sl_hos;
-
-	// Create emuMMC size label.
-	part_info.lbl_emu = lbl_sl_hos;
-	if (!emmc)
-	{
-		lv_obj_t *lbl_sl_emu = lv_label_create(cont_lbl, lbl_sl_hos);
-		lv_label_set_text(lbl_sl_emu, "#FF3C28    0 GiB#");
-		lv_obj_align(lbl_sl_emu, lbl_sl_hos, LV_ALIGN_OUT_BOTTOM_RIGHT, 0, LV_DPI / 3);
-		part_info.lbl_emu = lbl_sl_emu;
-	}
-
-	// Create L4T size label.
-	lv_obj_t *lbl_sl_l4t = lv_label_create(cont_lbl, lbl_sl_hos);
-	lv_label_set_text(lbl_sl_l4t, "#00DDFF    0 GiB#");
-	lv_obj_align(lbl_sl_l4t, part_info.lbl_emu, LV_ALIGN_OUT_BOTTOM_RIGHT, 0, LV_DPI / 3);
-	part_info.lbl_l4t = lbl_sl_l4t;
-
-	// Create Android size label.
-	lv_obj_t *lbl_sl_and = lv_label_create(cont_lbl, lbl_sl_hos);
-	lv_label_set_text(lbl_sl_and, "#FF8000    0 GiB#");
-	lv_obj_align(lbl_sl_and, lbl_sl_l4t, LV_ALIGN_OUT_BOTTOM_RIGHT, 0, LV_DPI / 3);
-	part_info.lbl_and = lbl_sl_and;
-
-	lv_obj_align(cont_lbl, bar_hos, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI * 11 - LV_DPI / 2, LV_DPI * 9 / 23);
+	_update_layout();
 
 	// Set partition manager notes.
 	lv_obj_t *lbl_notes = lv_label_create(h1, NULL);
 	lv_label_set_recolor(lbl_notes, true);
-	lv_label_set_style(lbl_notes, &hint_small_style);
 	if (!emmc)
 	{
 		lv_label_set_static_text(lbl_notes,
 			"Note 1: Only up to #C7EA46 1.2GB# can be backed up. If more, you will be asked to back them manually at the next step.\n"
 			"Note 2: Resized emuMMC formats the USER partition. A save data manager can be used to move them over.\n"
 			"Note 3: The #C7EA46 Flash Linux# and #C7EA46 Flash Android# will flash files if suitable partitions and installer files are found.\n");
-		lv_obj_align(lbl_notes, lbl_and, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 6 * 2);
 	}
 	else
 	{
 		lv_label_set_static_text(lbl_notes,
-			"Note 1: Any partition existing after the selected ones gets removed from the table.\n"
-			"Note 2: The HOS USER partition gets formatted. A save data manager can be used to move them over.\n"
-			"Note 3: The #C7EA46 Flash Linux# and #C7EA46 Flash Android# will flash files if suitable partitions and installer files are found.\n");
-		lv_obj_align(lbl_notes, lbl_and, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 6 * 4);
+			"Note 1: Resizing #C7EA46 HOS (USER)# will format it. Setting it to 0 will #C7EA46 remove# HOS from eMMC.\n"
+			"Note 2: Resized emuMMC formats the USER partition. A save data manager can be used to move them over.\n"
+			"Note 3: The #C7EA46 Flash Linux# and #C7EA46 Flash Android# will flash files if suitable partitions and installer files are found.\n"
+			"Note 4: A #C7EA46 HOS (FAT32)# partition gets all the space that is left.\n");
 	}
+	lv_label_set_style(lbl_notes, &hint_small_style);
+	lv_obj_align(lbl_notes, lbl_prev, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 5);
 
-	lv_obj_t *btn1 = NULL;
-	lv_obj_t *label_btn = NULL;
-	if (!emmc)
-	{
-		// Create UMS button.
-		btn1 = lv_btn_create(h1, NULL);
-		lv_obj_t *label_btn = lv_label_create(btn1, NULL);
-		lv_btn_set_fit(btn1, true, true);
-		lv_label_set_static_text(label_btn, SYMBOL_USB"  SD UMS");
-		lv_obj_align(btn1, h1, LV_ALIGN_IN_TOP_LEFT, 0, LV_DPI * 5);
-		lv_btn_set_action(btn1, LV_BTN_ACTION_CLICK, _action_part_manager_ums_sd);
-	}
+	// Create UMS button.
+	lv_obj_t *btn1 = lv_btn_create(h1, NULL);
+	lv_obj_t *label_btn = lv_label_create(btn1, NULL);
+	lv_btn_set_fit(btn1, true, true);
+	lv_label_set_static_text(label_btn, emmc ? SYMBOL_USB"  eMMC UMS" : SYMBOL_USB"  SD UMS");
+	lv_obj_align(btn1, h1, LV_ALIGN_IN_TOP_LEFT, 0, LV_DPI * 5);
+	lv_btn_set_action(btn1, LV_BTN_ACTION_CLICK, _action_part_manager_ums);
 
 	// Create Flash Linux button.
 	btn_flash_l4t = lv_btn_create(h1, NULL);
 	label_btn = lv_label_create(btn_flash_l4t, NULL);
 	lv_btn_set_fit(btn_flash_l4t, true, true);
 	lv_label_set_static_text(label_btn, SYMBOL_DOWNLOAD"  Flash Linux");
-	if (!emmc)
-		lv_obj_align(btn_flash_l4t, btn1, LV_ALIGN_OUT_RIGHT_MID, LV_DPI / 3, 0);
-	else
-		lv_obj_align(btn_flash_l4t, h1, LV_ALIGN_IN_TOP_LEFT, 0, LV_DPI * 5);
+	lv_obj_align(btn_flash_l4t, btn1, LV_ALIGN_OUT_RIGHT_MID, LV_DPI / 3, 0);
 	lv_btn_set_action(btn_flash_l4t, LV_BTN_ACTION_CLICK, _action_check_flash_linux);
 
 	// Disable Flash Linux button if partition not found.
 	u32 size_sct = _get_available_l4t_partition();
-	if (!l4t_flash_ctxt.offset_sct || size_sct < 0x800000)
-	{
-		lv_obj_set_click(btn_flash_l4t, false);
-		lv_btn_set_state(btn_flash_l4t, LV_BTN_STATE_INA);
-	}
+	_set_flash_button(btn_flash_l4t, l4t_flash_ctxt.offset_sct && size_sct >= 0x800000);
 
 	int part_type_and = _get_available_android_partition();
 
@@ -3345,10 +2806,9 @@ lv_res_t create_window_partition_manager(bool emmc)
 	{
 	case 0: // Disable Flash Android button if partition not found.
 		lv_label_set_static_text(label_btn, SYMBOL_DOWNLOAD"  Flash Android");
-		lv_obj_set_click(btn_flash_android, false);
-		lv_btn_set_state(btn_flash_android, LV_BTN_STATE_INA);
+		_set_flash_button(btn_flash_android, false);
 		break;
-	case 1: // Android 11.
+	case 1: // Android 10/11.
 		lv_label_set_static_text(label_btn, SYMBOL_DOWNLOAD"  Flash Android 11");
 		break;
 	case 2: // Android 13+
@@ -3362,20 +2822,17 @@ lv_res_t create_window_partition_manager(bool emmc)
 	btn1 = lv_btn_create(h1, NULL);
 	label_btn = lv_label_create(btn1, NULL);
 	lv_btn_set_fit(btn1, true, true);
-	lv_label_set_static_text(label_btn, SYMBOL_SD"  Next Step");
+	lv_label_set_static_text(label_btn, emmc ? SYMBOL_CHIP"  Next Step" : SYMBOL_SD"  Next Step");
 	lv_obj_align(btn1, h1, LV_ALIGN_IN_TOP_RIGHT, 0, LV_DPI * 5);
 	lv_btn_set_action(btn1, LV_BTN_ACTION_CLICK, _create_mbox_partitioning_next);
+
 	part_info.partition_button = btn1;
 
-	free(txt_buf);
-
-	if (!emmc)
-		sd_unmount();
-	else
-		emmc_end();
+	sd_unmount();
+	emmc_end();
 
 	return LV_RES_OK;
 }
 
-lv_res_t create_window_sd_partition_manager(lv_obj_t *btn)   { return create_window_partition_manager(false); }
-lv_res_t create_window_emmc_partition_manager(lv_obj_t *btn) { return create_window_partition_manager(true);  }
+lv_res_t create_window_sd_partition_manager(lv_obj_t *btn)   { return create_window_partition_manager(DRIVE_SD);   }
+lv_res_t create_window_emmc_partition_manager(lv_obj_t *btn) { return create_window_partition_manager(DRIVE_EMMC); }

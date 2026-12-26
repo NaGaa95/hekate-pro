@@ -24,16 +24,22 @@
 #include "gui_tools_partition_manager.h"
 #include "gui_emmc_tools.h"
 #include "fe_emummc_tools.h"
+#include "fe_emusd_tools.h"
 #include "../config.h"
 #include "../hos/pkg1.h"
 #include "../hos/pkg2.h"
 #include "../hos/hos.h"
 #include <libs/compr/blz.h>
+#include <libs/fatfs/diskio.h>
 #include <libs/fatfs/ff.h>
+#include <storage/boot_storage.h>
+#include <storage/mbr_gpt.h>
 
 lv_obj_t *ums_mbox;
 
 extern char *emmcsn_path_impl(char *path, char *sub_dir, char *filename, sdmmc_storage_t *storage);
+extern int dumps_mount();
+extern void dumps_unmount();
 
 static lv_obj_t *_create_container(lv_obj_t *parent)
 {
@@ -215,7 +221,7 @@ static lv_res_t _create_mbox_hid(usb_ctxt_t *usbs)
 	return LV_RES_OK;
 }
 
-static lv_res_t _create_mbox_ums(usb_ctxt_t *usbs)
+static lv_res_t _create_mbox_ums(usb_ctxt_t *usbs, const char *name)
 {
 	lv_obj_t *dark_bg = lv_obj_create(lv_scr_act(), NULL);
 	lv_obj_set_style(dark_bg, &mbox_darken);
@@ -228,41 +234,7 @@ static lv_res_t _create_mbox_ums(usb_ctxt_t *usbs)
 
 	char *txt_buf = malloc(SZ_4K);
 
-	s_printf(txt_buf, "#FF8000 USB Mass Storage#\n\n#C7EA46 Device:# ");
-
-	if (usbs->type == MMC_SD)
-	{
-		switch (usbs->partition)
-		{
-		case 0:
-			strcat(txt_buf, "SD Card");
-			break;
-		case EMMC_GPP + 1:
-			strcat(txt_buf, "emuMMC GPP");
-			break;
-		case EMMC_BOOT0 + 1:
-			strcat(txt_buf, "emuMMC BOOT0");
-			break;
-		case EMMC_BOOT1 + 1:
-			strcat(txt_buf, "emuMMC BOOT1");
-			break;
-		}
-	}
-	else
-	{
-		switch (usbs->partition)
-		{
-		case EMMC_GPP + 1:
-			strcat(txt_buf, "eMMC GPP");
-			break;
-		case EMMC_BOOT0 + 1:
-			strcat(txt_buf, "eMMC BOOT0");
-			break;
-		case EMMC_BOOT1 + 1:
-			strcat(txt_buf, "eMMC BOOT1");
-			break;
-		}
-	}
+	s_printf(txt_buf, "#FF8000 USB Mass Storage#\n\n#C7EA46 Device:# %s", name);
 
 	lv_mbox_set_text(mbox, txt_buf);
 	free(txt_buf);
@@ -317,7 +289,7 @@ static lv_res_t _create_mbox_ums(usb_ctxt_t *usbs)
 	return LV_RES_OK;
 }
 
-static lv_res_t _create_mbox_ums_error(int error)
+static lv_res_t _create_mbox_ums_error(const char *error)
 {
 	lv_obj_t *dark_bg = lv_obj_create(lv_scr_act(), NULL);
 	lv_obj_set_style(dark_bg, &mbox_darken);
@@ -327,18 +299,10 @@ static lv_res_t _create_mbox_ums_error(int error)
 	lv_obj_t * mbox = lv_mbox_create(dark_bg, NULL);
 	lv_mbox_set_recolor_text(mbox, true);
 
-	switch (error)
-	{
-	case 1:
-		lv_mbox_set_text(mbox, "#FF8000 USB Mass Storage#\n\n#FFFF00 Error mounting SD Card!#");
-		break;
-	case 2:
-		lv_mbox_set_text(mbox, "#FF8000 USB Mass Storage#\n\n#FFFF00 No emuMMC found active!#");
-		break;
-	case 3:
-		lv_mbox_set_text(mbox, "#FF8000 USB Mass Storage#\n\n#FFFF00 Active emuMMC is not partition based!#");
-		break;
-	}
+	char *txt_buf = malloc(SZ_4K);
+	s_printf(txt_buf, "#FF8000 USB Mass Storage#\n\n#FFFF00 %s#", error);
+	lv_mbox_set_text(mbox, txt_buf);
+	free(txt_buf);
 
 	lv_mbox_add_btns(mbox, mbox_btn_map, nyx_mbox_action);
 	lv_obj_set_width(mbox, LV_HOR_RES / 9 * 5);
@@ -362,7 +326,7 @@ static lv_res_t _action_hid_jc(lv_obj_t *btn)
 	bpmp_clk_rate_relaxed(true);
 	display_backlight_brightness(10, 1000);
 
-	usb_ctxt_t usbs;
+	usb_ctxt_t usbs = { 0 };
 	usbs.type = USB_HID_GAMEPAD;
 	usbs.system_maintenance = &manual_system_maintenance;
 	usbs.set_text = &usb_gadget_set_text;
@@ -386,7 +350,7 @@ static lv_res_t _action_hid_touch(lv_obj_t *btn)
 	bpmp_clk_rate_relaxed(true);
 	display_backlight_brightness(10, 1000);
 
-	usb_ctxt_t usbs;
+	usb_ctxt_t usbs = { 0 };
 	usbs.type = USB_HID_TOUCHPAD;
 	usbs.system_maintenance = &manual_system_maintenance;
 	usbs.set_text = &usb_gadget_set_text;
@@ -405,7 +369,7 @@ static lv_res_t _action_hid_touch(lv_obj_t *btn)
 static bool usb_msc_emmc_read_only;
 lv_res_t action_ums_sd(lv_obj_t *btn)
 {
-	usb_ctxt_t usbs;
+	usb_ctxt_t usbs = { 0 };
 	usbs.type = MMC_SD;
 	usbs.partition = 0;
 	usbs.offset = 0;
@@ -414,7 +378,7 @@ lv_res_t action_ums_sd(lv_obj_t *btn)
 	usbs.system_maintenance = &manual_system_maintenance;
 	usbs.set_text = &usb_gadget_set_text;
 
-	_create_mbox_ums(&usbs);
+	_create_mbox_ums(&usbs, "SD Card");
 
 	return LV_RES_OK;
 }
@@ -424,7 +388,7 @@ static lv_res_t _action_ums_emmc_boot0(lv_obj_t *btn)
 	if (!nyx_emmc_check_battery_enough())
 		return LV_RES_OK;
 
-	usb_ctxt_t usbs;
+	usb_ctxt_t usbs = { 0 };
 	usbs.type = MMC_EMMC;
 	usbs.partition = EMMC_BOOT0 + 1;
 	usbs.offset = 0;
@@ -433,7 +397,7 @@ static lv_res_t _action_ums_emmc_boot0(lv_obj_t *btn)
 	usbs.system_maintenance = &manual_system_maintenance;
 	usbs.set_text = &usb_gadget_set_text;
 
-	_create_mbox_ums(&usbs);
+	_create_mbox_ums(&usbs, "eMMC BOOT0");
 
 	return LV_RES_OK;
 }
@@ -443,7 +407,7 @@ static lv_res_t _action_ums_emmc_boot1(lv_obj_t *btn)
 	if (!nyx_emmc_check_battery_enough())
 		return LV_RES_OK;
 
-	usb_ctxt_t usbs;
+	usb_ctxt_t usbs = { 0 };
 	usbs.type = MMC_EMMC;
 	usbs.partition = EMMC_BOOT1 + 1;
 	usbs.offset = 0;
@@ -452,176 +416,230 @@ static lv_res_t _action_ums_emmc_boot1(lv_obj_t *btn)
 	usbs.system_maintenance = &manual_system_maintenance;
 	usbs.set_text = &usb_gadget_set_text;
 
-	_create_mbox_ums(&usbs);
+	_create_mbox_ums(&usbs, "eMMC BOOT1");
 
 	return LV_RES_OK;
 }
 
-static lv_res_t _action_ums_emmc_gpp(lv_obj_t *btn)
+lv_res_t action_ums_emmc_gpp(lv_obj_t *btn)
 {
 	if (!nyx_emmc_check_battery_enough())
 		return LV_RES_OK;
 
-	usb_ctxt_t usbs;
+	usb_ctxt_t usbs = { 0 };
 	usbs.type = MMC_EMMC;
 	usbs.partition = EMMC_GPP + 1;
 	usbs.offset = 0;
 	usbs.sectors = 0;
-	usbs.ro = usb_msc_emmc_read_only;
+	usbs.ro = btn && usb_msc_emmc_read_only; // The partition manager needs write access.
 	usbs.system_maintenance = &manual_system_maintenance;
 	usbs.set_text = &usb_gadget_set_text;
 
-	_create_mbox_ums(&usbs);
+	_create_mbox_ums(&usbs, "eMMC GPP");
+
+	return LV_RES_OK;
+}
+
+static const char *_ums_init_emu(usb_ctxt_t *usbs, int enabled, u32 sector, const char *path, const char *dir)
+{
+	const bool is_emmc = enabled == 4;
+
+	usbs->type    = is_emmc ? MMC_EMMC : MMC_SD;
+	usbs->emu_gpp = is_emmc;
+	usbs->offset  = sector;
+
+	if (sector)
+	{
+		if (is_emmc ? emmc_initialize(false) : (!sd_get_card_initialized() && sd_initialize(false)))
+			return is_emmc ? "Failed to init eMMC!" : "Failed to init SD Card!";
+
+		return NULL;
+	}
+
+	if (!path || (is_emmc ? emmc_mount() : sd_mount()))
+		return is_emmc ? "Failed to mount eMMC FAT partition!" : "Failed to mount SD Card!";
+
+	char files_path[0x100];
+	s_printf(files_path, "%s%s%s", is_emmc ? "emmc:" : "sd:", path, dir);
+	usbs->files = file_storage_init(files_path);
+
+	return usbs->files ? NULL : "Failed to open the files!";
+}
+
+static void _ums_run_emu(usb_ctxt_t *usbs, const char *name, const char *error)
+{
+	if (error)
+		_create_mbox_ums_error(error);
+	else
+	{
+		usbs->system_maintenance = &manual_system_maintenance;
+		usbs->set_text = &usb_gadget_set_text;
+		_create_mbox_ums(usbs, name);
+	}
+
+	file_storage_end(usbs->files);
+	sd_unmount();
+	emmc_end();
+}
+
+static lv_res_t _action_ums_emummc(u32 partition, const char *name)
+{
+	if (!nyx_emmc_check_battery_enough())
+		return LV_RES_OK;
+
+	usb_ctxt_t usbs = { 0 };
+	emummc_cfg_t emu_info = { 0 };
+	const char *error = "Failed to mount boot storage!";
+
+	if (!boot_storage_mount())
+	{
+		load_emummc_cfg(&emu_info);
+		boot_storage_unmount();
+
+		error = "No emuMMC found active!";
+		if (emu_info.enabled)
+			error = _ums_init_emu(&usbs, emu_info.enabled, emu_info.sector, emu_info.path, "/eMMC/");
+	}
+
+	usbs.partition = partition + 1;
+	usbs.ro = usb_msc_emmc_read_only;
+
+	if (!error && partition != EMMC_GPP)
+	{
+		usbs.sectors = 0x2000; // Forced 4MB.
+		if (!usbs.files && partition == EMMC_BOOT1)
+			usbs.offset += 0x2000;
+	}
+	else if (!error && usbs.files)
+		usbs.sectors = file_storage_get_size(usbs.files);
+	else if (!error)
+	{
+		usbs.offset += 0x4000;
+
+		error = "Corrupt emuMMC partition!";
+		gpt_header_t *gpt_hdr = malloc(SD_BLOCKSIZE);
+		if (!sdmmc_storage_read(usbs.type == MMC_EMMC ? &emmc_storage : &sd_storage, usbs.offset + 1, 1, gpt_hdr))
+		{
+			if (!memcmp(&gpt_hdr->signature, "EFI PART", 8))
+			{
+				error = NULL;
+				usbs.sectors = gpt_hdr->alt_lba + 1;
+			}
+		}
+		free(gpt_hdr);
+	}
+
+	_ums_run_emu(&usbs, name, error);
+
+	if (emu_info.path)
+		free(emu_info.path);
+	if (emu_info.nintendo_path)
+		free(emu_info.nintendo_path);
 
 	return LV_RES_OK;
 }
 
 static lv_res_t _action_ums_emuemmc_boot0(lv_obj_t *btn)
 {
-	if (!nyx_emmc_check_battery_enough())
-		return LV_RES_OK;
-
-	usb_ctxt_t usbs;
-
-	int error = sd_mount();
-	if (!error)
-	{
-		emummc_cfg_t emu_info;
-		load_emummc_cfg(&emu_info);
-
-		error = 2;
-		if (emu_info.enabled)
-		{
-			error = 3;
-			if (emu_info.sector)
-			{
-				error = 0;
-				usbs.offset = emu_info.sector;
-			}
-		}
-
-		if (emu_info.path)
-			free(emu_info.path);
-		if (emu_info.nintendo_path)
-			free(emu_info.nintendo_path);
-	}
-	sd_unmount();
-
-	if (error)
-		_create_mbox_ums_error(error);
-	else
-	{
-		usbs.type = MMC_SD;
-		usbs.partition = EMMC_BOOT0 + 1;
-		usbs.sectors = 0x2000; // Forced 4MB.
-		usbs.ro = usb_msc_emmc_read_only;
-		usbs.system_maintenance = &manual_system_maintenance;
-		usbs.set_text = &usb_gadget_set_text;
-		_create_mbox_ums(&usbs);
-	}
-
-	return LV_RES_OK;
+	return _action_ums_emummc(EMMC_BOOT0, "emuMMC BOOT0");
 }
 
 static lv_res_t _action_ums_emuemmc_boot1(lv_obj_t *btn)
 {
-	if (!nyx_emmc_check_battery_enough())
-		return LV_RES_OK;
-
-	usb_ctxt_t usbs;
-
-	int error = sd_mount();
-	if (!error)
-	{
-		emummc_cfg_t emu_info;
-		load_emummc_cfg(&emu_info);
-
-		error = 2;
-		if (emu_info.enabled)
-		{
-			error = 3;
-			if (emu_info.sector)
-			{
-				error = 0;
-				usbs.offset = emu_info.sector + 0x2000;
-			}
-		}
-
-		if (emu_info.path)
-			free(emu_info.path);
-		if (emu_info.nintendo_path)
-			free(emu_info.nintendo_path);
-	}
-	sd_unmount();
-
-	if (error)
-		_create_mbox_ums_error(error);
-	else
-	{
-		usbs.type = MMC_SD;
-		usbs.partition = EMMC_BOOT1 + 1;
-		usbs.sectors = 0x2000; // Forced 4MB.
-		usbs.ro = usb_msc_emmc_read_only;
-		usbs.system_maintenance = &manual_system_maintenance;
-		usbs.set_text = &usb_gadget_set_text;
-		_create_mbox_ums(&usbs);
-	}
-
-	return LV_RES_OK;
+	return _action_ums_emummc(EMMC_BOOT1, "emuMMC BOOT1");
 }
 
 static lv_res_t _action_ums_emuemmc_gpp(lv_obj_t *btn)
 {
+	return _action_ums_emummc(EMMC_GPP, "emuMMC GPP");
+}
+
+static lv_res_t _action_ums_emusd(lv_obj_t *btn)
+{
 	if (!nyx_emmc_check_battery_enough())
 		return LV_RES_OK;
 
-	usb_ctxt_t usbs;
+	usb_ctxt_t usbs = { 0 };
+	emusd_cfg_t emu_info = { 0 };
+	const char *error = "Failed to mount boot storage!";
 
-	int error = sd_mount();
-	if (!error)
+	if (!boot_storage_mount())
 	{
-		emummc_cfg_t emu_info;
-		load_emummc_cfg(&emu_info);
+		load_emusd_cfg(&emu_info);
+		boot_storage_unmount();
 
-		error = 2;
+		error = "No emuSD found active!";
 		if (emu_info.enabled)
-		{
-			error = 3;
-			if (emu_info.sector)
-			{
-				error = 1;
-				usbs.offset = emu_info.sector + 0x4000;
+			error = _ums_init_emu(&usbs, emu_info.enabled, emu_info.sector, emu_info.path, "/SD/");
+	}
 
-				u8 *gpt = malloc(SD_BLOCKSIZE);
-				if (!sdmmc_storage_read(&sd_storage, usbs.offset + 1, 1, gpt))
-				{
-					if (!memcmp(gpt, "EFI PART", 8))
-					{
-						error = 0;
-						usbs.sectors = *(u32 *)(gpt + 0x20) + 1; // Backup LBA + 1.
-					}
-				}
+	usbs.partition = EMMC_GPP + 1;
+
+	if (!error && usbs.files)
+		usbs.sectors = file_storage_get_size(usbs.files);
+	else if (!error)
+	{
+		// It starts with its own MBR.
+		error = "Corrupt emuSD partition!";
+		mbr_t *mbr = malloc(SD_BLOCKSIZE);
+		if (!sdmmc_storage_read(usbs.type == MMC_EMMC ? &emmc_storage : &sd_storage, usbs.offset, 1, mbr))
+		{
+			if (mbr->boot_signature == 0xAA55 && mbr->partitions[0].size_sct)
+			{
+				error = NULL;
+				usbs.sectors = mbr->partitions[0].start_sct + mbr->partitions[0].size_sct;
 			}
 		}
-
-		if (emu_info.path)
-			free(emu_info.path);
-		if (emu_info.nintendo_path)
-			free(emu_info.nintendo_path);
+		free(mbr);
 	}
-	sd_unmount();
 
-	if (error)
-		_create_mbox_ums_error(error);
-	else
+	_ums_run_emu(&usbs, "emuSD", error);
+
+	if (emu_info.path)
+		free(emu_info.path);
+
+	return LV_RES_OK;
+}
+
+static lv_res_t _action_ums_boot_storage(lv_obj_t *btn)
+{
+	if (!nyx_emmc_check_battery_enough())
+		return LV_RES_OK;
+
+	if (boot_storage_mount())
 	{
-		usbs.type = MMC_SD;
-		usbs.partition = EMMC_GPP + 1;
-		usbs.ro = usb_msc_emmc_read_only;
-		usbs.system_maintenance = &manual_system_maintenance;
-		usbs.set_text = &usb_gadget_set_text;
-		_create_mbox_ums(&usbs);
+		_create_mbox_ums_error("Failed to mount boot storage!");
+		return LV_RES_OK;
 	}
+
+	usb_ctxt_t usbs = { 0 };
+	const char *name = "Boot Drive (eMMC BOOT1)";
+	usbs.type = MMC_EMMC;
+
+	switch (boot_storage_get_drive())
+	{
+	case DRIVE_BOOT1_1MB:
+		usbs.offset    = SZ_1M / EMMC_BLOCKSIZE;
+		usbs.sectors   = (emmc_storage.ext_csd.boot_mult << 8) - usbs.offset;
+		usbs.partition = EMMC_BOOT1 + 1;
+		break;
+	case DRIVE_BOOT1:
+		usbs.partition = EMMC_BOOT1 + 1;
+		break;
+	case DRIVE_EMMC:
+		name = "Boot Drive (eMMC GPP)";
+		usbs.partition = EMMC_GPP + 1;
+		break;
+	default:
+		name = "Boot Drive (SD Card)";
+		usbs.type = MMC_SD;
+		break;
+	}
+
+	usbs.system_maintenance = &manual_system_maintenance;
+	usbs.set_text = &usb_gadget_set_text;
+
+	_create_mbox_ums(&usbs, name);
 
 	return LV_RES_OK;
 }
@@ -648,7 +666,7 @@ void nyx_run_ums(void *param)
 		_action_ums_emmc_boot1(NULL);
 		break;
 	case NYX_UMS_EMMC_GPP:
-		_action_ums_emmc_gpp(NULL);
+		action_ums_emmc_gpp(NULL);
 		break;
 	case NYX_UMS_EMUMMC_BOOT0:
 		_action_ums_emuemmc_boot0(NULL);
@@ -658,6 +676,15 @@ void nyx_run_ums(void *param)
 		break;
 	case NYX_UMS_EMUMMC_GPP:
 		_action_ums_emuemmc_gpp(NULL);
+		break;
+	case NYX_UMS_BOOT_STRG_SD:
+	case NYX_UMS_BOOT_STRG_BOOT1:
+	case NYX_UMS_BOOT_STRG_BOOT1_1MB:
+	case NYX_UMS_BOOT_STRG_GPP:
+		_action_ums_boot_storage(NULL);
+		break;
+	case NYX_UMS_EMUSD:
+		_action_ums_emusd(NULL);
 		break;
 	}
 }
@@ -715,18 +742,32 @@ static lv_res_t _create_window_usb_tools(lv_obj_t *parent)
 	lv_obj_t *label_txt2 = lv_label_create(h1, NULL);
 	lv_label_set_recolor(label_txt2, true);
 	lv_label_set_static_text(label_txt2,
-		"Allows you to mount the SD Card to a PC/Phone.\n"
+		"Allows you to mount the SD Card, emuSD or boot drive to a PC/Phone.\n"
 		"#C7EA46 All operating systems are supported. Access is# #FF8000 Read/Write.#");
 
 	lv_obj_set_style(label_txt2, &hint_small_style);
 	lv_obj_align(label_txt2, btn1, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3);
+
+	// Create emuSD UMS button.
+	lv_obj_t *btn_emusd = lv_btn_create(h1, btn1);
+	label_btn = lv_label_create(btn_emusd, NULL);
+	lv_label_set_static_text(label_btn, SYMBOL_MODULES_ALT"  emuSD");
+	lv_obj_align(btn_emusd, btn1, LV_ALIGN_OUT_RIGHT_MID, LV_DPI / 20, 0);
+	lv_btn_set_action(btn_emusd, LV_BTN_ACTION_CLICK, _action_ums_emusd);
+
+	// Create boot drive UMS button.
+	lv_obj_t *btn_boot_drive = lv_btn_create(h1, btn1);
+	label_btn = lv_label_create(btn_boot_drive, NULL);
+	lv_label_set_static_text(label_btn, boot_storage_get_drive() == DRIVE_SD ? SYMBOL_SD"  Boot Drive" : SYMBOL_CHIP"  Boot Drive");
+	lv_obj_align(btn_boot_drive, btn_emusd, LV_ALIGN_OUT_RIGHT_MID, LV_DPI / 20, 0);
+	lv_btn_set_action(btn_boot_drive, LV_BTN_ACTION_CLICK, _action_ums_boot_storage);
 
 	// Create RAW GPP button.
 	lv_obj_t *btn_gpp = lv_btn_create(h1, btn1);
 	label_btn = lv_label_create(btn_gpp, NULL);
 	lv_label_set_static_text(label_btn, SYMBOL_CHIP"  eMMC RAW GPP");
 	lv_obj_align(btn_gpp, label_txt2, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 2);
-	lv_btn_set_action(btn_gpp, LV_BTN_ACTION_CLICK, _action_ums_emmc_gpp);
+	lv_btn_set_action(btn_gpp, LV_BTN_ACTION_CLICK, action_ums_emmc_gpp);
 
 	// Create BOOT0 button.
 	lv_obj_t *btn_boot0 = lv_btn_create(h1, btn1);
@@ -954,7 +995,7 @@ static lv_res_t _create_window_unset_abit_tool(lv_obj_t *btn)
 		lv_obj_t * lb_val = lv_label_create(val, lb_desc);
 
 		char *path = malloc(0x1000);
-		path[0] = 0;
+		strcpy(path, "sd:");
 
 		lv_label_set_text(lb_val, "");
 		lv_obj_set_width(lb_val, lv_obj_get_width(val));
@@ -1141,7 +1182,8 @@ static lv_res_t _create_window_dump_pk12_tool(lv_obj_t *btn)
 
 	lv_obj_align(lb_desc2, lb_desc, LV_ALIGN_OUT_RIGHT_TOP, 0, 0);
 
-	if (sd_mount())
+	// The boot storage has the needed TSEC firmware.
+	if (boot_storage_mount() || dumps_mount())
 	{
 		lv_label_set_text(lb_desc, "#FFDD00 Failed to init SD!#");
 
@@ -1501,8 +1543,8 @@ out_free:
 	free(loader);
 	free(pkg2);
 	free(txt_buf);
+	dumps_unmount();
 	emmc_end();
-	sd_unmount();
 
 	if (mkey >= HOS_MKEY_VER_620)
 		se_aes_key_clear(8);
@@ -1582,7 +1624,7 @@ static void _create_tab_tools_emmc_sd_usb(lv_theme_t *th, lv_obj_t *parent)
 	lv_label_set_static_text(label_sep, "");
 
 	lv_obj_t *label_txt3 = lv_label_create(h2, NULL);
-	lv_label_set_static_text(label_txt3, "SD Partitions & USB");
+	lv_label_set_static_text(label_txt3, "Partitions & USB");
 	lv_obj_set_style(label_txt3, th->label.prim);
 	lv_obj_align(label_txt3, label_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, -LV_DPI * 3 / 10);
 
@@ -1598,16 +1640,23 @@ static void _create_tab_tools_emmc_sd_usb(lv_theme_t *th, lv_obj_t *parent)
 	}
 	label_btn = lv_label_create(btn3, NULL);
 	lv_btn_set_fit(btn3, true, true);
-	lv_label_set_static_text(label_btn, SYMBOL_SD"  Partition SD Card");
+	lv_label_set_static_text(label_btn, SYMBOL_SD"  SD Card");
 	lv_obj_align(btn3, line_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, LV_DPI / 4);
 	lv_btn_set_action(btn3, LV_BTN_ACTION_CLICK, create_window_sd_partition_manager);
-	lv_btn_set_action(btn3, LV_BTN_ACTION_LONG_PR, create_window_emmc_partition_manager);
+
+	// Create Partition eMMC button.
+	lv_obj_t *btn5 = lv_btn_create(h2, btn3);
+	label_btn = lv_label_create(btn5, NULL);
+	lv_label_set_static_text(label_btn, SYMBOL_CHIP"  eMMC");
+	lv_obj_align(btn5, btn3, LV_ALIGN_OUT_RIGHT_MID, LV_DPI / 10, 0);
+	lv_btn_set_action(btn5, LV_BTN_ACTION_CLICK, create_window_emmc_partition_manager);
 
 	lv_obj_t *label_txt4 = lv_label_create(h2, NULL);
 	lv_label_set_recolor(label_txt4, true);
 	lv_label_set_static_text(label_txt4,
-		"Allows you to partition the SD Card for using it with #C7EA46 emuMMC#,\n"
-		"#C7EA46 Android# and #C7EA46 Linux#. You can also flash Linux and Android.\n");
+		"Allows you to partition the SD Card or eMMC for using it with\n"
+		"#C7EA46 emuMMC#, #C7EA46 emuSD#, #C7EA46 Android# and #C7EA46 Linux#.\n"
+		"You can also flash Linux and Android.");
 	lv_obj_set_style(label_txt4, &hint_small_style);
 	lv_obj_align(label_txt4, btn3, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3);
 

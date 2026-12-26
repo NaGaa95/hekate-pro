@@ -22,4 +22,6 @@ SECTIONS {
 		*(.bss*)
 		__bss_end = .;
 	}
+	/* SECMON_MIN_START. The secmon gets loaded there, while hekate is still running. */
+	ASSERT(__bss_end <= 0x4002B000, "hekate is too big")
 }

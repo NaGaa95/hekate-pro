@@ -19,34 +19,38 @@
 #include <bdk.h>
 
 #include "gui.h"
+#include "gui_emummc_tools.h"
 #include "fe_emummc_tools.h"
 #include "gui_tools_partition_manager.h"
+#include <libs/fatfs/diskio.h>
 #include <libs/fatfs/ff.h>
+#include <storage/boot_storage.h>
 
 extern char *emmcsn_path_impl(char *path, char *sub_dir, char *filename, sdmmc_storage_t *storage);
 
 typedef struct _mbr_ctxt_t
 {
+	u8  drive;
 	u32 available;
-	u32 sector[3];
-	u32 resized_cnt[3];
+	u32 part_num[EMU_PARTS_MAX]; // Number of the MBR partition, or index of the GPT entry.
+	u32 sector[EMU_PARTS_MAX];
+	u32 part_size[EMU_PARTS_MAX];
+	u32 resized_cnt[EMU_PARTS_MAX];
+	u32 emmc_size_safe;
 
+	u32 selected;
 	int part_idx;
 	u32 sector_start;
+	u32 resized_count;
 } mbr_ctxt_t;
 
 static bool emummc_backup;
 static mbr_ctxt_t mbr_ctx;
-static lv_obj_t *emummc_manage_window;
-static lv_res_t (*emummc_tools)(lv_obj_t *btn);
 
 static lv_res_t _action_emummc_window_close(lv_obj_t *btn)
 {
 	nyx_win_close_action(btn);
-
-	// Delete and relaunch main emuMMC window.
-	lv_obj_del(emummc_manage_window);
-	(*emummc_tools)(NULL);
+	emu_reload_tab(&emummc_type);
 
 	return LV_RES_INV;
 }
@@ -55,11 +59,9 @@ static void _create_window_emummc()
 {
 	emmc_tool_gui_t emmc_tool_gui_ctxt;
 
-	lv_obj_t *win;
-	if (!mbr_ctx.part_idx)
-		win = nyx_create_standard_window(SYMBOL_DRIVE"  Create SD File emuMMC", _action_emummc_window_close);
-	else
-		win = nyx_create_standard_window(SYMBOL_DRIVE"  Create SD Partition emuMMC", _action_emummc_window_close);
+	char title[64];
+	s_printf(title, SYMBOL_DRIVE"  Create %s %s emuMMC", emu_drive_name(mbr_ctx.drive), mbr_ctx.part_idx ? "Partition" : "File");
+	lv_obj_t *win = nyx_create_standard_window(title, _action_emummc_window_close);
 
 	//Disable buttons.
 	nyx_window_toggle_buttons(win, true);
@@ -132,9 +134,9 @@ static void _create_window_emummc()
 	emmc_tool_gui_ctxt.label_finish = label_finish;
 
 	if (!mbr_ctx.part_idx)
-		dump_emummc_file(&emmc_tool_gui_ctxt);
+		dump_emummc_file(&emmc_tool_gui_ctxt, mbr_ctx.resized_count, mbr_ctx.drive);
 	else
-		dump_emummc_raw(&emmc_tool_gui_ctxt, mbr_ctx.part_idx, mbr_ctx.sector_start, mbr_ctx.resized_cnt[mbr_ctx.part_idx - 1]);
+		dump_emummc_raw(&emmc_tool_gui_ctxt, mbr_ctx.part_idx, mbr_ctx.sector_start, mbr_ctx.resized_count, mbr_ctx.drive);
 
 	nyx_window_toggle_buttons(win, false);
 }
@@ -147,8 +149,10 @@ static lv_res_t _create_emummc_raw_format(lv_obj_t * btns, const char * txt)
 	nyx_mbox_action(btns, txt);
 
 	// Create partition window.
-	if (!btn_idx)
+	if (!btn_idx && mbr_ctx.drive == DRIVE_SD)
 		create_window_sd_partition_manager(btns);
+	else if (!btn_idx)
+		create_window_emmc_partition_manager(btns);
 
 	mbr_ctx.part_idx = 0;
 	mbr_ctx.sector_start = 0;
@@ -156,41 +160,47 @@ static lv_res_t _create_emummc_raw_format(lv_obj_t * btns, const char * txt)
 	return LV_RES_INV;
 }
 
-static lv_res_t _create_emummc_raw_action(lv_obj_t * btns, const char * txt)
+static lv_res_t _create_emummc_resize_action(lv_obj_t *btns, const char *txt)
 {
 	int btn_idx = lv_btnm_get_pressed(btns);
-	lv_obj_t *bg = lv_obj_get_parent(lv_obj_get_parent(btns));
-
-	mbr_ctx.sector_start = 0x8000; // Protective offset.
-
-	switch (btn_idx)
-	{
-	case 0:
-		mbr_ctx.part_idx = 1;
-		mbr_ctx.sector_start += mbr_ctx.sector[0];
-		break;
-	case 1:
-		mbr_ctx.part_idx = 2;
-		mbr_ctx.sector_start += mbr_ctx.sector[1];
-		break;
-	case 2:
-		mbr_ctx.part_idx = 3;
-		mbr_ctx.sector_start += mbr_ctx.sector[2];
-		break;
-	default:
-		break;
-	}
-
-	if (btn_idx < 3)
-	{
-		lv_obj_set_style(bg, &lv_style_transp);
-		_create_window_emummc();
-	}
-
-	mbr_ctx.part_idx = 0;
-	mbr_ctx.sector_start = 0;
 
 	nyx_mbox_action(btns, txt);
+
+	// Use all of the partition. Exclude protective size and BOOT0/1.
+	if (!btn_idx)
+		mbr_ctx.resized_count = mbr_ctx.part_size[mbr_ctx.selected] - 0xC000;
+
+	if (btn_idx < 2)
+		_create_window_emummc();
+
+	return LV_RES_INV;
+}
+
+static lv_res_t _create_emummc_raw_action(lv_obj_t * btns, const char * txt)
+{
+	static const char *mbox_btn_resize[] = { "\222Yes", "\222No", "\222Cancel", "" };
+
+	u32 btn_idx = lv_btnm_get_pressed(btns);
+
+	nyx_mbox_action(btns, txt);
+
+	if (btn_idx >= EMU_PARTS_MAX || !mbr_ctx.part_size[btn_idx])
+		return LV_RES_INV;
+
+	mbr_ctx.selected      = btn_idx;
+	mbr_ctx.part_idx      = mbr_ctx.part_num[btn_idx];
+	mbr_ctx.sector_start  = mbr_ctx.sector[btn_idx] + 0x8000; // Protective offset.
+	mbr_ctx.resized_count = mbr_ctx.resized_cnt[btn_idx];
+
+	// Ask what to do, if the partition is much bigger than eMMC.
+	if (mbr_ctx.part_size[btn_idx] > mbr_ctx.emmc_size_safe + 0x40000)
+		emu_create_mbox(
+			"#C7EA46 The partition is larger than eMMC!#\n"
+			"Do you want to resize USER to use all of it?\n\n"
+			"#FFDD00 Note:# This will format USER.",
+			LV_HOR_RES / 9 * 6, mbox_btn_resize, _create_emummc_resize_action);
+	else
+		_create_window_emummc();
 
 	return LV_RES_INV;
 }
@@ -211,6 +221,7 @@ static void _create_mbox_emummc_raw()
 	mbr_t *mbr = (mbr_t *)malloc(sizeof(mbr_t));
 
 	memset(&mbr_ctx, 0, sizeof(mbr_ctxt_t));
+	mbr_ctx.drive = DRIVE_SD;
 
 	sd_mount();
 	sdmmc_storage_read(&sd_storage, 0, 1, mbr);
@@ -218,7 +229,7 @@ static void _create_mbox_emummc_raw()
 
 	emmc_initialize(false);
 
-	u32 emmc_size_safe = emmc_storage.sec_cnt + 0xC000; // eMMC GPP size + BOOT0/1.
+	mbr_ctx.emmc_size_safe = emmc_storage.sec_cnt + 0xC000; // eMMC GPP size + BOOT0/1.
 
 	emmc_end();
 
@@ -235,18 +246,13 @@ static void _create_mbox_emummc_raw()
 		if ((part_size >= 0x80F000) && part_start > 0x8000 && valid_part)
 		{
 			mbr_ctx.available |= BIT(i - 1);
-			mbr_ctx.sector[i - 1] = part_start;
+			mbr_ctx.part_num[i - 1]  = i;
+			mbr_ctx.sector[i - 1]    = part_start;
+			mbr_ctx.part_size[i - 1] = part_size;
 
-			// Only allow up to 28GB resized emuMMC.
-			if (part_size <= 0x3810000)
+			// Resize it if eMMC doesn't fit.
+			if (part_size < mbr_ctx.emmc_size_safe)
 				mbr_ctx.resized_cnt[i - 1] = part_size - 0xC000; // Save sectors count without protective size and BOOT0/1.
-			else if (part_size >= emmc_size_safe)
-				mbr_ctx.resized_cnt[i - 1] = 0;
-			else
-			{
-				mbr_ctx.available &= ~BIT(i - 1);
-				mbr_ctx.sector[i - 1] = 0;
-			}
 		}
 	}
 
@@ -309,26 +315,117 @@ static void _create_mbox_emummc_raw()
 	lv_obj_set_top(mbox, true);
 }
 
+static void _find_emummc_parts(emu_part_t *parts, u8 drive)
+{
+	u32 count = 0;
+
+	// On SD, these are the partitions of the MBR.
+	if (drive == DRIVE_SD)
+	{
+		if (sd_mount() && !sd_get_card_initialized())
+			return;
+
+		mbr_t *mbr = zalloc(sizeof(mbr_t));
+		sdmmc_storage_read(&sd_storage, 0, 1, mbr);
+		sd_unmount();
+
+		for (u32 i = 1; i < 4; i++)
+		{
+			// Skip Linux.
+			if (mbr->partitions[i].type == 0x83)
+				continue;
+
+			parts[count].idx   = i;
+			parts[count].start = mbr->partitions[i].start_sct;
+			parts[count].size  = mbr->partitions[i].size_sct;
+			count++;
+		}
+		free(mbr);
+
+		return;
+	}
+
+	// On eMMC, these are GPT partitions with a name that starts with emummc.
+	gpt_t *gpt = emu_read_gpt(drive);
+	for (s32 i = -1; gpt && count < EMU_PARTS_MAX && (i = gpt_find_part(gpt, "emummc", i)) != -1; count++)
+	{
+		parts[count].idx   = i;
+		parts[count].start = gpt->entries[i].lba_start;
+		parts[count].size  = gpt->entries[i].lba_end - gpt->entries[i].lba_start + 1;
+		gpt_get_name(parts[count].name, &gpt->entries[i]);
+	}
+	free(gpt);
+}
+
+static void _create_mbox_emummc_emmc_raw()
+{
+	emu_part_t parts[EMU_PARTS_MAX] = { 0 };
+
+	memset(&mbr_ctx, 0, sizeof(mbr_ctxt_t));
+	mbr_ctx.drive = DRIVE_EMMC;
+
+	_find_emummc_parts(parts, DRIVE_EMMC);
+
+	emmc_initialize(false);
+	mbr_ctx.emmc_size_safe = emmc_storage.sec_cnt + 0xC000; // eMMC GPP size + BOOT0/1.
+	emmc_end();
+
+	for (u32 i = 0; i < EMU_PARTS_MAX; i++)
+	{
+		// Check if at least 4GB.
+		if (parts[i].size < 0x80F000)
+		{
+			parts[i].size = 0;
+			continue;
+		}
+
+		mbr_ctx.part_num[i]    = parts[i].idx;
+		mbr_ctx.sector[i]      = parts[i].start;
+		mbr_ctx.part_size[i]   = parts[i].size;
+		mbr_ctx.resized_cnt[i] = parts[i].size - 0xC000; // Without protective size and BOOT0/1.
+	}
+
+	emu_create_mbox_parts(&emummc_type, DRIVE_EMMC, parts, _create_emummc_raw_action, _create_emummc_raw_format);
+}
+
+static u32 _get_emmc_size()
+{
+	emmc_initialize(false);
+	emmc_end();
+
+	return emmc_storage.sec_cnt >> 11;
+}
+
+static void _create_emummc_file(u32 size)
+{
+	if (size != _get_emmc_size())
+		mbr_ctx.resized_count = size << 11;
+
+	_create_window_emummc();
+}
+
 static lv_res_t _create_emummc_action(lv_obj_t * btns, const char * txt)
 {
 	int btn_idx = lv_btnm_get_pressed(btns);
-	lv_obj_t *bg = lv_obj_get_parent(lv_obj_get_parent(btns));
 
-	mbr_ctx.part_idx = 0;
-	mbr_ctx.sector_start = 0;
+	nyx_mbox_action(btns, txt);
+
+	memset(&mbr_ctx, 0, sizeof(mbr_ctxt_t));
 
 	switch (btn_idx)
 	{
 	case 0:
-		lv_obj_set_style(bg, &lv_style_transp);
-		_create_window_emummc();
+	case 2:
+		mbr_ctx.drive = !btn_idx ? DRIVE_SD : DRIVE_EMMC;
+		emu_create_mbox_file_size(&emummc_type, mbr_ctx.drive, 4 * 1024, 0, _get_emmc_size(), _create_emummc_file);
 		break;
 	case 1:
 		_create_mbox_emummc_raw();
 		break;
+	case 3:
+		_create_mbox_emummc_emmc_raw();
+		break;
 	}
-
-	nyx_mbox_action(btns, txt);
 
 	return LV_RES_INV;
 }
@@ -338,25 +435,14 @@ static lv_res_t _create_mbox_emummc_create(lv_obj_t *btn)
 	if (!nyx_emmc_check_battery_enough())
 		return LV_RES_OK;
 
-	lv_obj_t *dark_bg = lv_obj_create(lv_scr_act(), NULL);
-	lv_obj_set_style(dark_bg, &mbox_darken);
-	lv_obj_set_size(dark_bg, LV_HOR_RES, LV_VER_RES);
+	static const char * mbox_btn_map[] = { "\222SD File", "\222SD Partition", "\222eMMC File", "\222eMMC Partition", "\222Cancel", "" };
 
-	static const char * mbox_btn_map[] = { "\222SD File", "\222SD Partition", "\222Cancel", "" };
-	lv_obj_t * mbox = lv_mbox_create(dark_bg, NULL);
-	lv_mbox_set_recolor_text(mbox, true);
-	lv_obj_set_width(mbox, LV_HOR_RES / 9 * 6);
-
-	lv_mbox_set_text(mbox,
+	emu_create_mbox(
 		"Welcome to #C7EA46 emuMMC# creation tool!\n\n"
 		"Please choose what type of emuMMC you want to create.\n"
-		"#FF8000 SD File# is saved as files in the FAT partition.\n"
-		"#FF8000 SD Partition# is saved as raw image in an available partition.");
-
-	lv_mbox_add_btns(mbox, mbox_btn_map, _create_emummc_action);
-
-	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
-	lv_obj_set_top(mbox, true);
+		"#FF8000 File# is saved as files in the FAT partition.\n"
+		"#FF8000 Partition# is saved as raw image in an available partition.",
+		LV_HOR_RES / 9 * 8, mbox_btn_map, _create_emummc_action);
 
 	return LV_RES_OK;
 }
@@ -372,13 +458,7 @@ static void _change_raw_emummc_part_type()
 
 static lv_res_t _save_emummc_cfg_mig_mbox_action(lv_obj_t *btns, const char *txt)
 {
-	// Delete main emuMMC and popup windows and relaunch main emuMMC window.
-	lv_obj_del(emummc_manage_window);
-	nyx_mbox_action(btns, txt);
-
-	(*emummc_tools)(NULL);
-
-	return LV_RES_INV;
+	return emu_reload_mbox_action(&emummc_type, btns, txt);
 }
 
 static void _create_emummc_migrated_mbox()
@@ -394,7 +474,7 @@ static void _create_emummc_migrated_mbox()
 
 	lv_mbox_set_text(mbox,
 		"#FF8000 emuMMC Configuration#\n\n"
-		"#96FF00 The emuMMC configuration#\n#96FF00 was saved to sd card!#");
+		"#96FF00 The emuMMC configuration#\n#96FF00 was saved!#");
 
 	lv_mbox_add_btns(mbox, mbox_btn_map, _save_emummc_cfg_mig_mbox_action);
 
@@ -408,6 +488,7 @@ static void _migrate_sd_raw_emummc_based()
 	s_printf(tmp, "emuMMC/RAW%d", mbr_ctx.part_idx);
 
 	sd_mount();
+	boot_storage_mount();
 	f_mkdir("emuMMC");
 	f_mkdir(tmp);
 	strcat(tmp, "/raw_based");
@@ -423,10 +504,11 @@ static void _migrate_sd_raw_emummc_based()
 
 	_change_raw_emummc_part_type();
 
-	save_emummc_cfg(mbr_ctx.part_idx, mbr_ctx.sector_start, tmp);
+	save_emummc_cfg(mbr_ctx.part_idx, mbr_ctx.sector_start, tmp, DRIVE_SD);
 	_create_emummc_migrated_mbox();
 	free(tmp);
 
+	boot_storage_unmount();
 	sd_unmount();
 }
 
@@ -437,10 +519,13 @@ static void _migrate_sd_backup_file_based()
 	char *backup_path = (char *)malloc(128);
 	char *backup_file_path = (char *)malloc(128);
 
+	// Backup and emuMMC are both on the SD card. The boot storage has the config and the flag.
 	sd_mount();
+	boot_storage_mount();
+	f_mkdir("sd:emuMMC");
 	f_mkdir("emuMMC");
 
-	strcpy(emu_path, "emuMMC/BK");
+	strcpy(emu_path, "sd:emuMMC/BK");
 	u32 base_len = strlen(emu_path);
 
 	for (int j = 0; j < 100; j++)
@@ -452,13 +537,14 @@ static void _migrate_sd_backup_file_based()
 	base_len = strlen(emu_path);
 
 	f_mkdir(emu_path);
+	f_mkdir(emu_path + strlen("sd:"));
 	strcat(emu_path, "/eMMC");
 	f_mkdir(emu_path);
 
 	FIL fp;
 	// Create file based flag.
 	strcpy(emu_path + base_len, "/file_based");
-	f_open(&fp, "emuMMC/BK00/file_based", FA_CREATE_ALWAYS | FA_WRITE);
+	f_open(&fp, emu_path + strlen("sd:"), FA_CREATE_ALWAYS | FA_WRITE);
 	f_close(&fp);
 
 	if (!emummc_backup)
@@ -500,13 +586,16 @@ static void _migrate_sd_backup_file_based()
 		}
 	}
 
+	emu_path[base_len] = 0;
+	save_emummc_cfg(0, 0, emu_path + strlen("sd:"), DRIVE_SD);
+	_create_emummc_migrated_mbox();
+
 	free(emu_path);
 	free(parts_path);
 	free(backup_path);
 	free(backup_file_path);
 
-	save_emummc_cfg(0, 0, "emuMMC/BK00");
-	_create_emummc_migrated_mbox();
+	boot_storage_unmount();
 	sd_unmount();
 }
 
@@ -609,16 +698,6 @@ static lv_res_t _create_emummc_migrate_action(lv_obj_t * btns, const char * txt)
 
 	return LV_RES_INV;
 }
-
-typedef struct _emummc_images_t
-{
-	dirlist_t *dirlist;
-	u32 part_sector[3];
-	u32 part_type[3];
-	u32 part_end[3];
-	char part_path[3 * 128];
-	lv_obj_t *win;
-} emummc_images_t;
 
 static lv_res_t _create_mbox_emummc_migrate(lv_obj_t *btn)
 {
@@ -741,327 +820,21 @@ static lv_res_t _create_mbox_emummc_migrate(lv_obj_t *btn)
 	return LV_RES_OK;
 }
 
-static emummc_images_t *emummc_img;
-
-static lv_res_t _save_emummc_cfg_mbox_action(lv_obj_t *btns, const char *txt)
+static lv_res_t _create_change_emummc_window(lv_obj_t *btn)
 {
-	// Free components, delete main emuMMC and popup windows and relaunch main emuMMC window.
-	lv_obj_del(emummc_img->win);
-	lv_obj_del(emummc_manage_window);
-	free(emummc_img->dirlist);
-	free(emummc_img);
-
-	nyx_mbox_action(btns, txt);
-
-	(*emummc_tools)(NULL);
-
-	return LV_RES_INV;
-}
-
-static void _create_emummc_saved_mbox()
-{
-	lv_obj_t *dark_bg = lv_obj_create(lv_scr_act(), NULL);
-	lv_obj_set_style(dark_bg, &mbox_darken);
-	lv_obj_set_size(dark_bg, LV_HOR_RES, LV_VER_RES);
-
-	static const char *mbox_btn_map[] = { "\251", "OK", "\251", "" };
-	lv_obj_t * mbox = lv_mbox_create(dark_bg, NULL);
-	lv_mbox_set_recolor_text(mbox, true);
-	lv_obj_set_width(mbox, LV_HOR_RES / 9 * 4);
-
-	lv_mbox_set_text(mbox,
-		"#FF8000 emuMMC Configuration#\n\n"
-		"#96FF00 The emuMMC configuration#\n#96FF00 was saved to sd card!#");
-
-	lv_mbox_add_btns(mbox, mbox_btn_map, _save_emummc_cfg_mbox_action);
-
-	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
-	lv_obj_set_top(mbox, true);
-}
-
-static lv_res_t _save_raw_emummc_cfg_action(lv_obj_t * btn)
-{
-	lv_btn_ext_t *ext = lv_obj_get_ext_attr(btn);
-	switch (ext->idx)
-	{
-	case 0:
-		save_emummc_cfg(1, emummc_img->part_sector[0], &emummc_img->part_path[0]);
-		break;
-	case 1:
-		save_emummc_cfg(2, emummc_img->part_sector[1], &emummc_img->part_path[128]);
-		break;
-	case 2:
-		save_emummc_cfg(3, emummc_img->part_sector[2], &emummc_img->part_path[256]);
-		break;
-	}
-
-	_create_emummc_saved_mbox();
-	sd_unmount();
-
-	return LV_RES_INV;
-}
-
-static lv_res_t _save_disable_emummc_cfg_action(lv_obj_t * btn)
-{
-	save_emummc_cfg(0, 0, NULL);
-	_create_emummc_saved_mbox();
-	sd_unmount();
-
-	return LV_RES_INV;
-}
-
-static lv_res_t _save_file_emummc_cfg_action(lv_obj_t *btn)
-{
-	save_emummc_cfg(0, 0, lv_list_get_btn_text(btn));
-	_create_emummc_saved_mbox();
-	sd_unmount();
-
-	return LV_RES_INV;
-}
-
-static lv_res_t _action_win_change_emummc_close(lv_obj_t *btn)
-{
-	free(emummc_img->dirlist);
-	free(emummc_img);
-
-	return nyx_win_close_action(btn);
-}
-
-static lv_res_t _create_change_emummc_window(lv_obj_t *btn_caller)
-{
-	lv_obj_t *win = nyx_create_standard_window(SYMBOL_SETTINGS"  Change emuMMC", _action_win_change_emummc_close);
-	lv_win_add_btn(win, NULL, SYMBOL_POWER"  Disable", _save_disable_emummc_cfg_action);
-
-	sd_mount();
-
-	emummc_img = malloc(sizeof(emummc_images_t));
-	emummc_img->win = win;
-
-	mbr_t *mbr = (mbr_t *)malloc(sizeof(mbr_t));
-	char *path = malloc(512);
-
-	sdmmc_storage_read(&sd_storage, 0, 1, mbr);
-
-	memset(emummc_img->part_path, 0, 3 * 128);
-
-	for (int i = 1; i < 4; i++)
-	{
-		emummc_img->part_sector[i - 1] = mbr->partitions[i].start_sct;
-		emummc_img->part_end[i - 1]    = emummc_img->part_sector[i - 1] + mbr->partitions[i].size_sct - 1;
-		emummc_img->part_type[i - 1]   = mbr->partitions[i].type;
-	}
-	free(mbr);
-
-	emummc_img->dirlist = dirlist("emuMMC", NULL, DIR_SHOW_DIRS);
-
-	if (!emummc_img->dirlist)
-		goto out0;
-
-	u32 emummc_idx = 0;
-
-	FIL fp;
-
-	// Check for sd raw partitions, based on the folders in /emuMMC.
-	while (emummc_img->dirlist->name[emummc_idx])
-	{
-		s_printf(path, "emuMMC/%s/raw_based", emummc_img->dirlist->name[emummc_idx]);
-
-		if (!f_stat(path, NULL))
-		{
-			f_open(&fp, path, FA_READ);
-			u32 curr_list_sector = 0;
-			f_read(&fp, &curr_list_sector, 4, NULL);
-			f_close(&fp);
-
-			// Check if there's a HOS image there.
-			if ((curr_list_sector == 2) || (emummc_img->part_sector[0] && curr_list_sector >= emummc_img->part_sector[0] &&
-				curr_list_sector < emummc_img->part_end[0] && emummc_img->part_type[0] != 0x83))
-			{
-				s_printf(&emummc_img->part_path[0], "emuMMC/%s", emummc_img->dirlist->name[emummc_idx]);
-				emummc_img->part_sector[0] = curr_list_sector;
-				emummc_img->part_end[0]    = 0;
-			}
-			else if (emummc_img->part_sector[1] && curr_list_sector >= emummc_img->part_sector[1] &&
-				curr_list_sector < emummc_img->part_end[1] && emummc_img->part_type[1] != 0x83)
-			{
-				s_printf(&emummc_img->part_path[1 * 128], "emuMMC/%s", emummc_img->dirlist->name[emummc_idx]);
-				emummc_img->part_sector[1] = curr_list_sector;
-				emummc_img->part_end[1]    = 0;
-			}
-			else if (emummc_img->part_sector[2] && curr_list_sector >= emummc_img->part_sector[2] &&
-				curr_list_sector < emummc_img->part_end[2] && emummc_img->part_type[2] != 0x83)
-			{
-				s_printf(&emummc_img->part_path[2 * 128], "emuMMC/%s", emummc_img->dirlist->name[emummc_idx]);
-				emummc_img->part_sector[2] = curr_list_sector;
-				emummc_img->part_end[2]    = 0;
-			}
-		}
-		emummc_idx++;
-	}
-
-	emummc_idx = 0;
-	u32 file_based_idx = 0;
-
-	// Sanitize the directory list with sd file based ones.
-	while (emummc_img->dirlist->name[emummc_idx])
-	{
-		s_printf(path, "emuMMC/%s/file_based", emummc_img->dirlist->name[emummc_idx]);
-
-		if (!f_stat(path, NULL))
-		{
-			char *tmp = emummc_img->dirlist->name[emummc_idx];
-			memcpy(emummc_img->dirlist->name[file_based_idx], tmp, strlen(tmp) + 1);
-			file_based_idx++;
-		}
-		emummc_idx++;
-	}
-	emummc_img->dirlist->name[file_based_idx] = NULL;
-
-out0:;
-	static lv_style_t h_style;
-	lv_style_copy(&h_style, &lv_style_transp);
-	h_style.body.padding.inner = 0;
-	h_style.body.padding.hor = LV_DPI - (LV_DPI / 4);
-	h_style.body.padding.ver = LV_DPI / 6;
-
-	// Create SD Raw Partitions container.
-	lv_obj_t *h1 = lv_cont_create(win, NULL);
-	lv_cont_set_style(h1, &h_style);
-	lv_cont_set_fit(h1, false, true);
-	lv_obj_set_width(h1, (LV_HOR_RES / 9) * 4);
-	lv_obj_set_click(h1, false);
-	lv_cont_set_layout(h1, LV_LAYOUT_OFF);
-
-	lv_obj_t *label_sep = lv_label_create(h1, NULL);
-	lv_label_set_static_text(label_sep, "");
-
-	lv_obj_t *label_txt = lv_label_create(h1, NULL);
-	lv_label_set_static_text(label_txt, "SD Raw Partitions");
-	lv_obj_set_style(label_txt, lv_theme_get_current()->label.prim);
-	lv_obj_align(label_txt, label_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, -(LV_DPI / 2));
-
-	lv_obj_t *line_sep = lv_line_create(h1, NULL);
-	static const lv_point_t line_pp[] = { {0, 0}, { LV_HOR_RES - (LV_DPI - (LV_DPI / 4)) * 2, 0} };
-	lv_line_set_points(line_sep, line_pp, 2);
-	lv_line_set_style(line_sep, lv_theme_get_current()->line.decor);
-	lv_obj_align(line_sep, label_txt, LV_ALIGN_OUT_BOTTOM_LEFT, -(LV_DPI / 4), LV_DPI / 8);
-
-	lv_obj_t *btn = NULL;
-	lv_btn_ext_t *ext;
-	lv_obj_t *btn_label = NULL;
-	lv_obj_t *lv_desc = NULL;
-	char *txt_buf = malloc(SZ_16K);
-
-	// Create RAW buttons.
-	for (u32 raw_btn_idx = 0; raw_btn_idx < 3; raw_btn_idx++)
-	{
-		btn = lv_btn_create(h1, btn);
-		ext = lv_obj_get_ext_attr(btn);
-		ext->idx = raw_btn_idx;
-		btn_label = lv_label_create(btn, btn_label);
-
-		lv_btn_set_state(btn, LV_BTN_STATE_REL);
-		lv_obj_set_click(btn, true);
-
-		if (emummc_img->part_type[raw_btn_idx] != 0x83)
-		{
-			s_printf(txt_buf, "SD RAW %d", raw_btn_idx + 1);
-			lv_label_set_text(btn_label, txt_buf);
-		}
-
-		if (!emummc_img->part_sector[raw_btn_idx] || emummc_img->part_type[raw_btn_idx] == 0x83 || !emummc_img->part_path[raw_btn_idx * 128])
-		{
-			lv_btn_set_state(btn, LV_BTN_STATE_INA);
-			lv_obj_set_click(btn, false);
-
-			if (emummc_img->part_type[raw_btn_idx] == 0x83)
-				lv_label_set_static_text(btn_label, "Linux");
-		}
-
-		if (!raw_btn_idx)
-		{
-			lv_btn_set_fit(btn, false, true);
-			lv_obj_set_width(btn, LV_DPI * 3);
-			lv_obj_align(btn, line_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 2, LV_DPI / 5);
-		}
-		else
-			lv_obj_align(btn, lv_desc, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3);
-
-		lv_btn_set_action(btn, LV_BTN_ACTION_CLICK, _save_raw_emummc_cfg_action);
-
-		lv_desc = lv_label_create(h1, lv_desc);
-		lv_label_set_recolor(lv_desc, true);
-		lv_obj_set_style(lv_desc, &hint_small_style);
-
-		s_printf(txt_buf, "Sector start: 0x%08X\nFolder: %s", emummc_img->part_sector[raw_btn_idx], &emummc_img->part_path[raw_btn_idx * 128]);
-		lv_label_set_text(lv_desc, txt_buf);
-		lv_obj_align(lv_desc, btn, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 5);
-	}
-	free(txt_buf);
-
-	// Create SD File Based container.
-	lv_obj_t *h2 = lv_cont_create(win, NULL);
-	lv_cont_set_style(h2, &h_style);
-	lv_cont_set_fit(h2, false, true);
-	lv_obj_set_width(h2, (LV_HOR_RES / 9) * 4);
-	lv_obj_set_click(h2, false);
-	lv_cont_set_layout(h2, LV_LAYOUT_OFF);
-	lv_obj_align(h2, h1, LV_ALIGN_OUT_RIGHT_TOP, LV_DPI * 17 / 29, 0);
-
-	label_sep = lv_label_create(h2, NULL);
-	lv_label_set_static_text(label_sep, "");
-
-	lv_obj_t *label_txt3 = lv_label_create(h2, NULL);
-	lv_label_set_static_text(label_txt3, "SD File Based");
-	lv_obj_set_style(label_txt3, lv_theme_get_current()->label.prim);
-	lv_obj_align(label_txt3, label_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, -LV_DPI / 7);
-
-	line_sep = lv_line_create(h2, line_sep);
-	lv_obj_align(line_sep, label_txt3, LV_ALIGN_OUT_BOTTOM_LEFT, -(LV_DPI / 2), LV_DPI / 8);
-	lv_line_set_style(line_sep, lv_theme_get_current()->line.decor);
-
-	lv_obj_t *list_sd_based = lv_list_create(h2, NULL);
-	lv_obj_align(list_sd_based, line_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 2, LV_DPI / 4);
-
-	lv_obj_set_size(list_sd_based, LV_HOR_RES * 4 / 10, LV_VER_RES * 6 / 10);
-	lv_list_set_single_mode(list_sd_based, true);
-
-	if (!emummc_img->dirlist)
-		goto out1;
-
-	emummc_idx = 0;
-
-	// Add file based to the list.
-	while (emummc_img->dirlist->name[emummc_idx])
-	{
-		s_printf(path, "emuMMC/%s", emummc_img->dirlist->name[emummc_idx]);
-
-		lv_list_add(list_sd_based, NULL, path, _save_file_emummc_cfg_action);
-
-		emummc_idx++;
-	}
-
-out1:
-	free(path);
-	sd_unmount();
+	emu_create_window_change(&emummc_type);
 
 	return LV_RES_OK;
 }
 
-lv_res_t create_win_emummc_tools(lv_obj_t *btn)
+static void _create_tab_emummc_tools(lv_obj_t *parent)
 {
-	lv_obj_t *win = nyx_create_standard_window(SYMBOL_EDIT"  emuMMC Manage", NULL);
-
-	// Set resources to be managed by other windows.
-	emummc_manage_window = win;
-	emummc_tools = (void *)create_win_emummc_tools;
-
-	sd_mount();
+	boot_storage_mount();
 
 	emummc_cfg_t emu_info;
 	load_emummc_cfg(&emu_info);
 
-	sd_unmount();
+	boot_storage_unmount();
 
 	static lv_style_t h_style;
 	lv_style_copy(&h_style, &lv_style_transp);
@@ -1070,7 +843,7 @@ lv_res_t create_win_emummc_tools(lv_obj_t *btn)
 	h_style.body.padding.ver = LV_DPI / 9;
 
 	// Create emuMMC Info & Selection container.
-	lv_obj_t *h1 = lv_cont_create(win, NULL);
+	lv_obj_t *h1 = lv_cont_create(parent, NULL);
 	lv_cont_set_style(h1, &h_style);
 	lv_cont_set_fit(h1, false, true);
 	lv_obj_set_width(h1, (LV_HOR_RES / 9) * 4);
@@ -1103,12 +876,14 @@ lv_res_t create_win_emummc_tools(lv_obj_t *btn)
 
 	if (emu_info.enabled)
 	{
+		const u8 drive = emu_info.enabled == 4 ? DRIVE_EMMC : DRIVE_SD;
+
 		if (emu_info.sector)
-			s_printf(txt_buf, "#00DDFF Type:# SD Raw Partition\n#00DDFF Sector:# 0x%08X\n#00DDFF Nintendo folder:# %s\n",
-				emu_info.sector, emu_info.nintendo_path ? emu_info.nintendo_path : "");
+			s_printf(txt_buf, "#00DDFF Type:# %s Raw Partition\n#00DDFF Sector:# 0x%08X\n#00DDFF Nintendo folder:# %s\n",
+				emu_drive_name(drive), emu_info.sector, emu_info.nintendo_path ? emu_info.nintendo_path : "");
 		else
-			s_printf(txt_buf, "#00DDFF Type:# SD File\n#00DDFF Base folder:# %s\n#00DDFF Nintendo folder:# %s\n",
-				emu_info.path ? emu_info.path : "", emu_info.nintendo_path ? emu_info.nintendo_path : "");
+			s_printf(txt_buf, "#00DDFF Type:# %s File\n#00DDFF Base folder:# %s\n#00DDFF Nintendo folder:# %s\n",
+				emu_drive_name(drive), emu_info.path ? emu_info.path : "", emu_info.nintendo_path ? emu_info.nintendo_path : "");
 
 		lv_label_set_text(label_txt2, txt_buf);
 	}
@@ -1138,14 +913,14 @@ lv_res_t create_win_emummc_tools(lv_obj_t *btn)
 	lv_label_set_recolor(label_txt2, true);
 	lv_label_set_static_text(label_txt2,
 		"Choose between images created in the emuMMC folder\n"
-		"or in SD card partitions. You can have at most 3 partition\n"
-		"based and countless file based.");
+		"or in SD card and eMMC partitions. You can have at most 3\n"
+		"partition based on each and countless file based.");
 
 	lv_obj_set_style(label_txt2, &hint_small_style);
 	lv_obj_align(label_txt2, btn2, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3);
 
 	// Create emuMMC Tools container.
-	lv_obj_t *h2 = lv_cont_create(win, NULL);
+	lv_obj_t *h2 = lv_cont_create(parent, NULL);
 	lv_cont_set_style(h2, &h_style);
 	lv_cont_set_fit(h2, false, true);
 	lv_obj_set_width(h2, (LV_HOR_RES / 9) * 4);
@@ -1175,8 +950,9 @@ lv_res_t create_win_emummc_tools(lv_obj_t *btn)
 	lv_obj_t *label_txt4 = lv_label_create(h2, NULL);
 	lv_label_set_recolor(label_txt4, true);
 	lv_label_set_static_text(label_txt4,
-		"Allows you to create a new #C7EA46 SD File# or #C7EA46 SD Raw Partition#\n"
-		"emuMMC. You can create it from eMMC or a eMMC Backup.\n");
+		"Allows you to create a new #C7EA46 File# or #C7EA46 Raw Partition# emuMMC on\n"
+		"SD card or eMMC. You can create it from eMMC or a\n"
+		"eMMC Backup.");
 
 	lv_obj_set_style(label_txt4, &hint_small_style);
 	lv_obj_align(label_txt4, btn3, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3);
@@ -1196,5 +972,9 @@ lv_res_t create_win_emummc_tools(lv_obj_t *btn)
 	lv_obj_set_style(label_txt4, &hint_small_style);
 	lv_obj_align(label_txt4, btn4, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3);
 
-	return LV_RES_OK;
+	// Everything has its size now.
+	lv_obj_align(h1, parent, LV_ALIGN_IN_TOP_LEFT, 0, 0);
+	lv_obj_align(h2, h1, LV_ALIGN_OUT_RIGHT_TOP, LV_DPI * 17 / 29, 0);
 }
+
+const emu_type_t emummc_type = { "emuMMC", _find_emummc_parts, save_emummc_cfg, _create_tab_emummc_tools };

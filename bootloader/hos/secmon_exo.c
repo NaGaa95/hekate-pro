@@ -24,12 +24,18 @@
 #include "../config.h"
 #include <libs/fatfs/ff.h>
 #include "../storage/emummc.h"
+#include "../storage/emusd.h"
+#include <storage/boot_storage.h>
 
 enum emuMMC_Type
 {
 	emuMMC_None = 0,
+	// Stored on the SD card.
 	emuMMC_Partition,
 	emuMMC_File,
+	// Stored on the eMMC.
+	emuMMC_eMMC_Partition,
+	emuMMC_eMMC_File,
 	emuMMC_MAX
 };
 
@@ -66,6 +72,16 @@ typedef struct
 	char nintendo_path[EMUMMC_FILE_PATH_MAX];
 } exo_emummc_config_t;
 
+typedef struct
+{
+	emummc_base_config_t base_cfg;
+	union
+	{
+		emummc_partition_config_t partition_cfg;
+		emummc_file_config_t file_cfg;
+	};
+} exo_emusd_config_t;
+
 typedef struct _exo_cfg_t
 {
 	u32 magic;
@@ -77,7 +93,10 @@ typedef struct _exo_cfg_t
 	u32 uart_baudrate;
 	u32 rsvd1[2];
 	exo_emummc_config_t emummc_cfg;
+	exo_emusd_config_t emusd_cfg;
 } exo_cfg_t;
+
+_Static_assert(sizeof(exo_cfg_t) == 0x1C0, "exo_cfg_t doesn't match exosphere's");
 
 typedef struct _atm_meta_t
 {
@@ -139,6 +158,14 @@ typedef struct _atm_fatal_error_ctx
 #define  EXO_FLAG_BC_MEM_MODE     BIT(8)
 
 #define EXO_FW_VER(mj, mn) (((mj) << 24) | ((mn) << 16))
+
+static u32 _get_emummc_type(int enabled, u32 sector)
+{
+	if (enabled == 4)
+		return sector ? emuMMC_eMMC_Partition : emuMMC_eMMC_File;
+
+	return sector ? emuMMC_Partition : emuMMC_File;
+}
 
 void config_exosphere(launch_ctxt_t *ctxt, u32 warmboot_base)
 {
@@ -207,8 +234,11 @@ void config_exosphere(launch_ctxt_t *ctxt, u32 warmboot_base)
 	// Parse exosphere.ini.
 	if (!ctxt->stock)
 	{
+		char ini_path[64];
+
 		LIST_INIT(ini_exo_sections);
-		if (!ini_parse(&ini_exo_sections, "exosphere.ini", false))
+		emusd_get_path(ini_path, "exosphere.ini");
+		if (!ini_parse(&ini_exo_sections, ini_path, false))
 		{
 			LIST_FOREACH_ENTRY(ini_sec_t, ini_sec, &ini_exo_sections, link)
 			{
@@ -249,7 +279,8 @@ void config_exosphere(launch_ctxt_t *ctxt, u32 warmboot_base)
 		if (!ctxt->exo_ctx.usb3_force)
 		{
 			LIST_INIT(ini_sys_sections);
-			if (!ini_parse(&ini_sys_sections, "atmosphere/config/system_settings.ini", false))
+			emusd_get_path(ini_path, "atmosphere/config/system_settings.ini");
+			if (!ini_parse(&ini_sys_sections, ini_path, false))
 			{
 				LIST_FOREACH_ENTRY(ini_sec_t, ini_sec, &ini_sys_sections, link)
 				{
@@ -323,11 +354,33 @@ void config_exosphere(launch_ctxt_t *ctxt, u32 warmboot_base)
 		pkg1_warmboot_rsa_mod(warmboot_base);
 	}
 
-	if (emu_cfg.enabled && !h_cfg.emummc_force_disable)
+	const bool emummc_enabled = emu_cfg.enabled && !h_cfg.emummc_force_disable;
+
+	// The emuMMC driver needs both to be valid.
+	if (emummc_enabled || emusd_is_enabled())
 	{
 		exo_cfg->emummc_cfg.base_cfg.magic = EMUMMC_MAGIC;
-		exo_cfg->emummc_cfg.base_cfg.type = emu_cfg.sector ? emuMMC_Partition : emuMMC_File;
+		exo_cfg->emummc_cfg.base_cfg.type = emuMMC_None;
 		exo_cfg->emummc_cfg.base_cfg.fs_ver = emu_cfg.fs_ver;
+
+		exo_cfg->emusd_cfg.base_cfg.magic = EMUMMC_MAGIC;
+		exo_cfg->emusd_cfg.base_cfg.type = emuMMC_None;
+		exo_cfg->emusd_cfg.base_cfg.fs_ver = emu_cfg.fs_ver;
+	}
+
+	if (emusd_is_enabled())
+	{
+		exo_cfg->emusd_cfg.base_cfg.type = _get_emummc_type(emu_sd_cfg.enabled, emu_sd_cfg.sector);
+
+		if (emu_sd_cfg.sector)
+			exo_cfg->emusd_cfg.partition_cfg.start_sector = emu_sd_cfg.sector;
+		else
+			strcpy((char *)exo_cfg->emusd_cfg.file_cfg.path, emu_sd_cfg.path);
+	}
+
+	if (emummc_enabled)
+	{
+		exo_cfg->emummc_cfg.base_cfg.type = _get_emummc_type(emu_cfg.enabled, emu_cfg.sector);
 		exo_cfg->emummc_cfg.base_cfg.id = emu_cfg.id;
 
 		if (emu_cfg.sector)
@@ -409,13 +462,14 @@ void secmon_exo_check_panic()
 
 	// Save context to the SD card.
 	char filepath[0x40];
+	f_mkdir("atmosphere");
 	f_mkdir("atmosphere/fatal_errors");
 	strcpy(filepath, "atmosphere/fatal_errors/report_");
 	itoa((u32)((u64)rpt->report_identifier >> 32), filepath + strlen(filepath), 16);
 	itoa((u32)(rpt->report_identifier), filepath + strlen(filepath), 16);
 	strcat(filepath, ".bin");
 
-	if (!sd_save_to_file((void *)rpt, sizeof(atm_fatal_error_ctx), filepath))
+	if (!boot_storage_save_to_file((void *)rpt, sizeof(atm_fatal_error_ctx), filepath))
 	{
 		gfx_con.fntsz = 8;
 		WPRINTFARGS("Report saved to %s\n", filepath);

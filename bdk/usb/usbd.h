@@ -19,6 +19,7 @@
 #ifndef _USB_H_
 #define _USB_H_
 
+#include <storage/file_based_storage.h>
 #include <utils/types.h>
 
 #define USB_TD_BUFFER_PAGE_SIZE 0x1000
@@ -196,6 +197,8 @@ typedef struct _usb_ctxt_t
 	u32 offset;
 	u32 sectors;
 	u32 ro;
+	bool emu_gpp;          // The partition is an emulated one, inside of eMMC GPP.
+	file_storage_t *files; // Use these files instead of a drive.
 
 	// HID.
 	u32 idle;

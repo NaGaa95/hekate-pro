@@ -13,6 +13,8 @@
 
 #include <libs/fatfs/diskio.h>	/* FatFs lower layer API */
 
+#include "../../storage/emusd.h"
+
 /*-----------------------------------------------------------------------*/
 /* Get Drive Status                                                      */
 /*-----------------------------------------------------------------------*/
@@ -43,7 +45,21 @@ DRESULT disk_read (
 	UINT count		/* Number of sectors to read */
 )
 {
-	return sdmmc_storage_read(&sd_storage, sector, count, buff);
+	switch (pdrv)
+	{
+	case DRIVE_SD:
+		return sdmmc_storage_read(&sd_storage, sector, count, buff);
+	case DRIVE_EMMC:
+		return emmc_hw_part_read(EMMC_GPP, sector, count, buff);
+	case DRIVE_BOOT1:
+		return emmc_hw_part_read(EMMC_BOOT1, sector, count, buff);
+	case DRIVE_BOOT1_1MB:
+		return emmc_hw_part_read(EMMC_BOOT1, sector + SZ_1M / EMMC_BLOCKSIZE, count, buff);
+	case DRIVE_EMUSD:
+		return emusd_storage_read(sector, count, buff);
+	}
+
+	return RES_ERROR;
 }
 
 /*-----------------------------------------------------------------------*/
@@ -56,7 +72,21 @@ DRESULT disk_write (
 	UINT count			/* Number of sectors to write */
 )
 {
-	return sdmmc_storage_write(&sd_storage, sector, count, (void *)buff);
+	switch (pdrv)
+	{
+	case DRIVE_SD:
+		return sdmmc_storage_write(&sd_storage, sector, count, (void *)buff);
+	case DRIVE_EMMC:
+		return emmc_hw_part_write(EMMC_GPP, sector, count, (void *)buff);
+	case DRIVE_BOOT1:
+		return emmc_hw_part_write(EMMC_BOOT1, sector, count, (void *)buff);
+	case DRIVE_BOOT1_1MB:
+		return emmc_hw_part_write(EMMC_BOOT1, sector + SZ_1M / EMMC_BLOCKSIZE, count, (void *)buff);
+	case DRIVE_EMUSD:
+		return emusd_storage_write(sector, count, (void *)buff);
+	}
+
+	return RES_ERROR;
 }
 
 /*-----------------------------------------------------------------------*/

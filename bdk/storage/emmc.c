@@ -25,6 +25,10 @@
 
 static u16 emmc_errors[3] = { 0 }; // Init and Read/Write errors.
 static u32 emmc_mode = EMMC_MMC_HS400;
+static bool emmc_init_done = false;
+static bool emmc_keep_on = false;
+static bool emmc_mounted = false;
+static FATFS *emmc_gpp_fs = NULL;
 
 sdmmc_t emmc_sdmmc;
 sdmmc_storage_t emmc_storage;
@@ -61,7 +65,27 @@ u32 emmc_get_mode()
 	return emmc_mode;
 }
 
-void emmc_end() { sdmmc_storage_end(&emmc_storage); }
+void emmc_end()
+{
+	if (emmc_keep_on)
+		return;
+
+	emmc_unmount();
+
+	if (emmc_init_done)
+		sdmmc_storage_end(&emmc_storage);
+	emmc_init_done = false;
+}
+
+void emmc_set_keep_on(bool enable)
+{
+	emmc_keep_on = enable;
+}
+
+bool emmc_get_initialized()
+{
+	return emmc_init_done;
+}
 
 int emmc_init_retry(bool power_cycle)
 {
@@ -72,7 +96,7 @@ int emmc_init_retry(bool power_cycle)
 	if (power_cycle)
 	{
 		emmc_mode--;
-		emmc_end();
+		sdmmc_storage_end(&emmc_storage);
 	}
 
 	// Get init parameters.
@@ -97,7 +121,10 @@ int emmc_init_retry(bool power_cycle)
 		emmc_mode = EMMC_MMC_HS400;
 	}
 
-	return sdmmc_storage_init_mmc(&emmc_storage, &emmc_sdmmc, bus_width, type);
+	int res = sdmmc_storage_init_mmc(&emmc_storage, &emmc_sdmmc, bus_width, type);
+	emmc_init_done = !res;
+
+	return res;
 }
 
 int emmc_initialize(bool power_cycle)
@@ -107,7 +134,9 @@ int emmc_initialize(bool power_cycle)
 		emmc_mode = EMMC_MMC_HS400;
 
 	if (power_cycle)
-		emmc_end();
+		sdmmc_storage_end(&emmc_storage);
+	else if (emmc_init_done) // The user partition is always selected after an init.
+		return emmc_storage.partition != EMMC_GPP ? emmc_set_partition(EMMC_GPP) : 0;
 
 	int res = emmc_init_retry(false);
 
@@ -126,12 +155,77 @@ int emmc_initialize(bool power_cycle)
 		}
 	}
 
-	emmc_end();
+	sdmmc_storage_end(&emmc_storage);
 
 	return 1;
 }
 
 int emmc_set_partition(u32 partition) { return sdmmc_storage_set_mmc_partition(&emmc_storage, partition); }
+
+static int _emmc_hw_part_rw(u32 partition, u32 sector, u32 num_sectors, void *buf, bool is_write)
+{
+	const u32 prev_partition = emmc_storage.partition;
+
+	if (prev_partition != partition && emmc_set_partition(partition))
+		return 1;
+
+	int res = is_write ? sdmmc_storage_write(&emmc_storage, sector, num_sectors, buf) :
+						 sdmmc_storage_read(&emmc_storage, sector, num_sectors, buf);
+
+	if (prev_partition != partition && emmc_set_partition(prev_partition))
+		return 1;
+
+	return res;
+}
+
+int emmc_hw_part_read(u32 partition, u32 sector, u32 num_sectors, void *buf)
+{
+	return _emmc_hw_part_rw(partition, sector, num_sectors, buf, false);
+}
+
+int emmc_hw_part_write(u32 partition, u32 sector, u32 num_sectors, void *buf)
+{
+	return _emmc_hw_part_rw(partition, sector, num_sectors, buf, true);
+}
+
+int emmc_mount()
+{
+	if (emmc_get_mounted())
+		return 0;
+
+	if (emmc_initialize(false))
+		return 1;
+
+	if (!emmc_gpp_fs)
+		emmc_gpp_fs = zalloc(sizeof(FATFS));
+
+	if (f_mount(emmc_gpp_fs, "emmc:", 1))
+	{
+		f_unmount("emmc:");
+		return 1;
+	}
+
+	emmc_mounted = true;
+
+	return 0;
+}
+
+void emmc_unmount()
+{
+	if (emmc_mounted)
+		f_unmount("emmc:");
+	emmc_mounted = false;
+}
+
+bool emmc_get_mounted()
+{
+	return emmc_init_done && emmc_mounted;
+}
+
+FATFS *emmc_get_fs()
+{
+	return emmc_gpp_fs;
+}
 
 void emmc_gpt_parse(link_t *gpt)
 {

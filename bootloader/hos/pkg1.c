@@ -25,6 +25,8 @@
 #include "hos.h"
 #include "pkg1.h"
 #include "../config.h"
+#include "../storage/emusd.h"
+#include <storage/boot_storage.h>
 #include <libs/compr/lz4.h>
 
 // Secmon package2 signature/hash checks patches for Erista.
@@ -344,6 +346,15 @@ void pkg1_warmboot_patch(void *hos_ctxt)
 		*(vu32 *)(ctxt->pkg1_id->warmboot_base + warmboot_patchset[i].off) = warmboot_patchset[i].val;
 }
 
+static void _warmboot_path(char *path, u32 fuses)
+{
+	char name[] = "warmboot_mariko/wb_00.bin";
+	itoa(fuses, &name[19 + (fuses < 0x10 ? 1 : 0)], 16);
+	name[21] = '.';
+
+	emusd_get_path(path, name);
+}
+
 int pkg1_warmboot_config(void *hos_ctxt, u32 warmboot_base, u32 fuses_fw, u8 mkey)
 {
 	launch_ctxt_t *ctxt = (launch_ctxt_t *)hos_ctxt;
@@ -356,30 +367,45 @@ int pkg1_warmboot_config(void *hos_ctxt, u32 warmboot_base, u32 fuses_fw, u8 mke
 		// Check if not overridden.
 		if (!ctxt->warmboot)
 		{
-			char path[32];
-			strcpy(path, "warmboot_mariko/wb_00.bin");
-			itoa(fuses_fw, &path[19 + (fuses_fw < 0x10 ? 1 : 0)], 16);
-			path[21] = '.';
+			char path[64];
+			_warmboot_path(path, fuses_fw);
 
 			//!OBSOLETE: Check if warmboot fw does not exist and save it.
 			if (ctxt->warmboot_size && warmboot_base && f_stat(path, NULL))
 			{
-				f_mkdir("warmboot_mariko");
-				sd_save_to_file((void *)warmboot_base, ctxt->warmboot_size, path);
+				char dir[64];
+				emusd_get_path(dir, "warmboot_mariko");
+				f_mkdir(dir);
+				boot_storage_save_to_file((void *)warmboot_base, ctxt->warmboot_size, path);
 			}
 
 			// Load sc7exit-fw from storage if low.
 			if (burnt_fuses > fuses_fw)
 			{
 				//!TODO: Update on fuse burns.
-				void *warmboot_fw = sd_file_read("bootloader/sys/l4t/sc7exit_b01.bin", &ctxt->warmboot_size);
-				fuses_fw = *(u32 *)warmboot_fw;
+				void *warmboot_fw = boot_storage_file_read("bootloader/sys/l4t/sc7exit_b01.bin", &ctxt->warmboot_size);
 
-				// Check if high enough.
-				if (!warmboot_fw || burnt_fuses > fuses_fw)
-					res = 1;
+				// Check if high enough. If not, a newer one could have been saved from another HOS version.
+				if (!warmboot_fw || burnt_fuses > *(u32 *)warmboot_fw)
+				{
+					for (u32 fuses = burnt_fuses; fuses <= 32 && !ctxt->warmboot; fuses++)
+					{
+						_warmboot_path(path, fuses);
+						if (f_stat(path, NULL))
+							continue;
+
+						ctxt->warmboot = emusd_file_read(path, &ctxt->warmboot_size);
+						fuses_fw = fuses;
+					}
+
+					if (ctxt->warmboot)
+						burnt_fuses = fuses_fw;
+					else
+						res = 1;
+				}
 				else
 				{
+					fuses_fw = *(u32 *)warmboot_fw;
 					ctxt->warmboot = warmboot_fw + sizeof(u32);
 					ctxt->warmboot_size -= sizeof(u32) * 2;
 					burnt_fuses = fuses_fw;

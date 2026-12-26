@@ -23,6 +23,7 @@
 #include "../hos/hos.h"
 #include "../hos/pkg1.h"
 #include <libs/fatfs/ff.h>
+#include <storage/boot_storage.h>
 
 #include <stdlib.h>
 
@@ -34,6 +35,8 @@ extern volatile nyx_storage_t *nyx_str;
 
 extern lv_res_t launch_payload(lv_obj_t *list);
 extern char *emmcsn_path_impl(char *path, char *sub_dir, char *filename, sdmmc_storage_t *storage);
+extern int dumps_mount();
+extern void dumps_unmount();
 
 static lv_res_t _create_window_dump_done(int error, char *dump_filenames)
 {
@@ -74,7 +77,7 @@ static lv_res_t _cal0_dump_window_action(lv_obj_t *btns, const char * txt)
 
 	if (btn_idx == 1)
 	{
-		int error = sd_mount();
+		int error = dumps_mount();
 
 		if (!error)
 		{
@@ -82,7 +85,7 @@ static lv_res_t _cal0_dump_window_action(lv_obj_t *btns, const char * txt)
 			emmcsn_path_impl(path, "/dumps", "cal0.bin", NULL);
 			error = sd_save_to_file((u8 *)cal0_buf, SZ_32K, path);
 
-			sd_unmount();
+			dumps_unmount();
 		}
 
 		_create_window_dump_done(error, "cal0.bin");
@@ -94,7 +97,7 @@ static lv_res_t _cal0_dump_window_action(lv_obj_t *btns, const char * txt)
 
 static lv_res_t _battery_dump_window_action(lv_obj_t * btn)
 {
-	int error = sd_mount();
+	int error = dumps_mount();
 
 	if (!error)
 	{
@@ -106,7 +109,7 @@ static lv_res_t _battery_dump_window_action(lv_obj_t * btn)
 		emmcsn_path_impl(path, "/dumps", "fuel_gauge.bin", NULL);
 		error = sd_save_to_file((u8 *)buf, 0x200, path);
 
-		sd_unmount();
+		dumps_unmount();
 	}
 
 	_create_window_dump_done(error, "fuel_gauge.bin");
@@ -118,7 +121,7 @@ static lv_res_t _bootrom_dump_window_action(lv_obj_t * btn)
 {
 	static const u32 BOOTROM_SIZE = 0x18000;
 
-	int error = sd_mount();
+	int error = dumps_mount();
 	if (!error)
 	{
 		char path[64];
@@ -149,7 +152,7 @@ static lv_res_t _bootrom_dump_window_action(lv_obj_t * btn)
 
 		memcpy((void*)IPATCH_BASE, ipatch_cam, sizeof(ipatch_cam));
 
-		sd_unmount();
+		dumps_unmount();
 	}
 	_create_window_dump_done(error, "evp_thunks.bin, bootrom_patched.bin, bootrom_unpatched.bin");
 
@@ -179,7 +182,7 @@ static void _unlock_reserved_odm_fuses(bool lock)
 
 static lv_res_t _fuse_dump_window_action(lv_obj_t * btn)
 {
-	int error = sd_mount();
+	int error = dumps_mount();
 	if (!error)
 	{
 		char path[128];
@@ -213,7 +216,7 @@ static lv_res_t _fuse_dump_window_action(lv_obj_t * btn)
 		if (h_cfg.t210b01)
 			_unlock_reserved_odm_fuses(true);
 
-		sd_unmount();
+		dumps_unmount();
 	}
 
 	if (!h_cfg.t210b01)
@@ -230,7 +233,7 @@ static lv_res_t _kfuse_dump_window_action(lv_obj_t * btn)
 	int error = kfuse_read(buf);
 
 	if (!error)
-		error = sd_mount();
+		error = dumps_mount();
 
 	if (!error)
 	{
@@ -238,7 +241,7 @@ static lv_res_t _kfuse_dump_window_action(lv_obj_t * btn)
 		emmcsn_path_impl(path, "/dumps", "kfuses.bin", NULL);
 		error = sd_save_to_file((u8 *)buf, KFUSE_NUM_WORDS * 4, path);
 
-		sd_unmount();
+		dumps_unmount();
 	}
 
 	_create_window_dump_done(error, "kfuses.bin");
@@ -268,7 +271,7 @@ static lv_res_t _create_mbox_cal0(lv_obj_t *btn)
 	lv_label_set_style(lb_desc, &monospace_text);
 	lv_obj_set_width(lb_desc, LV_HOR_RES / 9 * 4);
 
-	sd_mount();
+	boot_storage_mount();
 
 	// Dump CAL0.
 	int cal0_res = hos_dump_cal0();
@@ -368,7 +371,7 @@ static lv_res_t _create_mbox_cal0(lv_obj_t *btn)
 
 out:
 	free(txt_buf);
-	sd_unmount();
+	boot_storage_unmount();
 
 	lv_mbox_add_btns(mbox, mbox_btn_map, _cal0_dump_window_action);
 
@@ -2819,7 +2822,7 @@ static lv_res_t _create_window_sdcard_info_status(lv_obj_t *btn)
 
 	manual_system_maintenance(true);
 
-	f_getfree("", &sd_fs.free_clst, NULL);
+	f_getfree("sd:", &sd_fs.free_clst, NULL);
 
 	lv_label_set_text(lb_desc3,
 		"#00DDFF Found FAT FS:#\n"
@@ -3115,7 +3118,7 @@ static bool _lockpick_exists_check()
 
 	bool found = false;
 	void *buf = malloc(0x200);
-	if (!sd_mount())
+	if (!boot_storage_mount())
 	{
 		FIL fp;
 		if (f_open(&fp, "bootloader/payloads/Lockpick_RCM.bin", FA_READ))
@@ -3140,7 +3143,7 @@ static bool _lockpick_exists_check()
 
 out:
 	free(buf);
-	sd_unmount();
+	boot_storage_unmount();
 
 	return found;
 }

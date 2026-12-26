@@ -19,6 +19,7 @@
 #define NX_EMMC_BIS_H
 
 #include <storage/emmc.h>
+#include <storage/file_based_storage.h>
 #include <storage/sdmmc.h>
 
 #define NAND_PATROL_SECTOR   0xC20
@@ -237,7 +238,9 @@ typedef struct _nx_emmc_cal0_t
 
 int  nx_emmc_bis_read(u32 sector, u32 count, void *buff);
 int  nx_emmc_bis_write(u32 sector, u32 count, void *buff);
-void nx_emmc_bis_init(emmc_part_t *part, bool enable_cache, u32 emummc_offset);
+// Without a storage it uses eMMC, or the enabled emuMMC in the bootloader.
+void nx_emmc_bis_init(emmc_part_t *part, bool enable_cache, sdmmc_storage_t *emummc_storage, u32 emummc_offset);
+void nx_emmc_bis_init_file_based(emmc_part_t *part, bool enable_cache, file_storage_t *emummc_files);
 void nx_emmc_bis_end();
 
 #endif

@@ -21,6 +21,7 @@
 
 #include "config.h"
 #include <libs/fatfs/ff.h>
+#include <storage/boot_storage.h>
 
 void set_default_configuration()
 {
@@ -186,9 +187,9 @@ int create_config_entry()
 
 int create_nyx_config_entry(bool force_unmount)
 {
-	bool sd_mounted = sd_get_card_mounted();
+	bool was_mounted = boot_storage_get_mounted();
 
-	if (sd_mount())
+	if (boot_storage_mount())
 		return 1;
 
 	char lbuf[64];
@@ -249,8 +250,8 @@ int create_nyx_config_entry(bool force_unmount)
 
 	f_close(&fp);
 
-	if (force_unmount || !sd_mounted)
-		sd_unmount();
+	if (force_unmount || !was_mounted)
+		boot_storage_unmount();
 
 	return 0;
 }

@@ -26,6 +26,7 @@
 #include <soc/pmc.h>
 #include <soc/timer.h>
 #include <soc/t210.h>
+#include <storage/boot_storage.h>
 #include <storage/sd.h>
 #include <utils/util.h>
 
@@ -272,7 +273,8 @@ void power_set_state(power_state_t state)
 {
 	u8 reg;
 
-	// Unmount and power down sd card.
+	// Unmount and power down boot storage and sd card.
+	boot_storage_end();
 	sd_end();
 
 	// De-initialize and power down various hardware.

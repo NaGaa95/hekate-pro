@@ -25,6 +25,7 @@
 #include "../config.h"
 #include <libs/fatfs/ff.h>
 #include "../storage/emummc.h"
+#include "../storage/emusd.h"
 
 //#define DPRINTF(...) gfx_printf(__VA_ARGS__)
 #define DPRINTF(...)
@@ -85,9 +86,11 @@ typedef struct _pkg3_content_t
 static void _pkg3_update_r2p()
 {
 	u32 size = 0;
-	u8 *r2p_payload = sd_file_read("atmosphere/reboot_payload.bin", &size);
+	char path[64];
+	emusd_get_path(path, "atmosphere/reboot_payload.bin");
+	u8 *r2p_payload = emusd_file_read(path, &size);
 
-	is_ipl_updated(r2p_payload, size, "atmosphere/reboot_payload.bin", h_cfg.updater2p ? true : false);
+	is_ipl_updated(r2p_payload, size, path, h_cfg.updater2p ? true : false);
 
 	free(r2p_payload);
 }
@@ -160,7 +163,9 @@ int parse_pkg3(launch_ctxt_t *ctxt, const char *path)
 #endif
 
 	// Try to open PKG3.
-	if (f_open(&fp, path, FA_READ) != FR_OK)
+	char pkg3_path[256];
+	emusd_get_path(pkg3_path, path);
+	if (f_open(&fp, pkg3_path, FA_READ) != FR_OK)
 		return 1;
 
 	void *pkg3 = malloc(f_size(&fp));

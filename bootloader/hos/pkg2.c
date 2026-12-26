@@ -27,6 +27,7 @@
 #include <libs/compr/blz.h>
 #include <libs/fatfs/ff.h>
 #include "../storage/emummc.h"
+#include <storage/boot_storage.h>
 
 //#define DPRINTF(...) gfx_printf(__VA_ARGS__)
 #define DPRINTF(...)
@@ -375,7 +376,7 @@ static int _kipm_inject(const char *kipm_path, char *target_name, pkg2_kip1_info
 		return 1;
 
 	u32 size = 0;
-	u8 *kipm_data = (u8 *)sd_file_read(kipm_path, &size);
+	u8 *kipm_data = (u8 *)boot_storage_file_read(kipm_path, &size);
 	if (!kipm_data)
 		return 1;
 

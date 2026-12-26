@@ -21,7 +21,7 @@
 #include "elfload/elfload.h"
 #include <module.h>
 #include <mem/heap.h>
-#include <storage/sd.h>
+#include <storage/boot_storage.h>
 #include <utils/types.h>
 
 #include <gfx_utils.h>
@@ -59,7 +59,7 @@ int ianos_loader(ianos_lib_t *lib, char *path)
 		lib->bdk = &_bdk_params;
 
 	// Read library.
-	ctx.eaddr = (Elf_Addr)sd_file_read(path, NULL);
+	ctx.eaddr = (Elf_Addr)boot_storage_file_read(path, NULL);
 	if (!ctx.eaddr)
 		goto error;
 
@@ -121,7 +121,7 @@ uintptr_t ianos_static_module(char *path, void *private)
 	Elf_Addr epaddr = 0;
 
 	// Read library.
-	ctx.eaddr = (Elf_Addr)sd_file_read(path, NULL);
+	ctx.eaddr = (Elf_Addr)boot_storage_file_read(path, NULL);
 	if (!ctx.eaddr)
 		goto error;
 

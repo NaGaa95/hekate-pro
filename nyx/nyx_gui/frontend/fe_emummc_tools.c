@@ -25,10 +25,13 @@
 
 #include "gui.h"
 #include "fe_emummc_tools.h"
+#include "gui_emu_tools.h"
 #include "../config.h"
 #include "../hos/hos.h"
 #include <libs/fatfs/diskio.h>
 #include <libs/fatfs/ff.h>
+#include <storage/boot_storage.h>
+#include <storage/file_based_storage.h>
 
 #define OUT_FILENAME_SZ      128
 #define NUM_SECTORS_PER_ITER 8192 // 4MB Cache.
@@ -73,9 +76,10 @@ void load_emummc_cfg(emummc_cfg_t *emu_info)
 	ini_free(&ini_sections);
 }
 
-void save_emummc_cfg(u32 part_idx, u32 sector_start, const char *path)
+void save_emummc_cfg(u32 part_idx, u32 sector_start, const char *path, u8 drive)
 {
-	sd_mount();
+	boot_storage_mount();
+	f_mkdir("emuMMC");
 
 	char lbuf[16];
 	FIL fp;
@@ -85,7 +89,9 @@ void save_emummc_cfg(u32 part_idx, u32 sector_start, const char *path)
 
 	// Add config entry.
 	f_puts("[emummc]\nenabled=", &fp);
-	if (part_idx && sector_start)
+	if (drive == DRIVE_EMMC && (sector_start || path))
+		f_puts("4", &fp);
+	else if (part_idx && sector_start)
 	{
 		itoa(part_idx, lbuf, 10);
 		f_puts(lbuf, &fp);
@@ -140,21 +146,199 @@ void update_emummc_base_folder(char *outFilename, u32 sdPathLen, u32 currPartIdx
 		itoa(currPartIdx, &outFilename[sdPathLen], 10);
 }
 
-static int _dump_emummc_file_part(emmc_tool_gui_t *gui, char *sd_path, sdmmc_storage_t *storage, const emmc_part_t *part)
+// GPP of an emuMMC. It can be split into files or be a part of a drive.
+typedef struct _emummc_gpp_t
+{
+	file_storage_t *files;
+	u32 sector;
+	u8  drive;
+} emummc_gpp_t;
+
+static int _emu_drive_write(u8 drive, u32 sector, u32 num_sectors, void *buf)
+{
+	// The selected eMMC partition is the one that gets copied.
+	if (drive == DRIVE_SD)
+		return sdmmc_storage_write(&sd_storage, sector, num_sectors, buf);
+	else
+		return emmc_hw_part_write(EMMC_GPP, sector, num_sectors, buf);
+}
+
+static int _emummc_gpp_write(const emummc_gpp_t *gpp, u32 sector, u32 num_sectors, void *buf)
+{
+	if (gpp->files)
+		return file_storage_write(gpp->files, NULL, sector, num_sectors, buf);
+	else
+		return _emu_drive_write(gpp->drive, gpp->sector + sector, num_sectors, buf);
+}
+
+static int _emummc_clear_nand_patrol(const emummc_gpp_t *gpp, void *buf)
+{
+	memset(buf, 0, EMMC_BLOCKSIZE);
+
+	// It's in BOOT0. That is 2 * 4MB in front of a raw based GPP.
+	if (gpp->files)
+		return file_storage_write(gpp->files, "BOOT0", NAND_PATROL_SECTOR, 1, buf);
+	else
+		return _emu_drive_write(gpp->drive, gpp->sector - 0x4000 + NAND_PATROL_SECTOR, 1, buf);
+}
+
+static int _emummc_get_user_offset(emmc_tool_gui_t *gui, u32 *user_offset)
+{
+	LIST_INIT(gpt_parsed);
+	emmc_gpt_parse(&gpt_parsed);
+	emmc_part_t *user_part = emmc_part_find(&gpt_parsed, "USER");
+	if (user_part)
+		*user_offset = user_part->lba_start;
+	emmc_gpt_free(&gpt_parsed);
+
+	if (user_part)
+		return 0;
+
+	s_printf(gui->txt_buf, "\n#FFDD00 USER partition not found!#\n");
+	lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
+	manual_system_maintenance(true);
+
+	return 1;
+}
+
+static int _emummc_resize_user(emmc_tool_gui_t *gui, const emummc_gpp_t *gpp, u32 user_offset, u32 resized_count)
+{
+	lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, "Done!\n");
+
+	// Calculate USER size and set it for FatFS.
+	u32 user_sectors = resized_count - user_offset - 33;
+	user_sectors = ALIGN_DOWN(user_sectors, 0x20); // Align down to cluster size.
+	disk_set_info(DRIVE_EMU, SET_SECTOR_COUNT, &user_sectors);
+
+	// Initialize BIS for emuMMC. BIS keys should be already in place.
+	emmc_part_t user_part = {0};
+	user_part.lba_start = user_offset;
+	user_part.lba_end = user_offset + user_sectors - 1;
+	strcpy(user_part.name, "USER");
+	if (gpp->files)
+		nx_emmc_bis_init_file_based(&user_part, true, gpp->files);
+	else
+		nx_emmc_bis_init(&user_part, true, emu_drive_storage(gpp->drive), gpp->sector);
+
+	s_printf(gui->txt_buf, "Formatting USER... ");
+	lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
+	manual_system_maintenance(true);
+
+	// Format USER partition as FAT32 with 16KB cluster and PRF2SAFE.
+	u8 *buff = malloc(SZ_4M);
+	int mkfs_error = f_mkfs("emu:", FM_FAT32 | FM_SFD | FM_PRF2, 16384, buff, SZ_4M);
+	free(buff);
+
+	// Flush BIS cache, deinit, clear BIS keys slots and reinstate SBK.
+	nx_emmc_bis_end();
+	hos_bis_keys_clear();
+
+	if (mkfs_error)
+	{
+		s_printf(gui->txt_buf, "#FF0000 Failed (%d)!#\nPlease try again...\n", mkfs_error);
+		lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
+
+		return 1;
+	}
+	lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, "Done!\n");
+
+	s_printf(gui->txt_buf, "Writing new GPT... ");
+	lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
+	manual_system_maintenance(true);
+
+	// Read MBR and GPT.
+	mbr_t mbr;
+	gpt_t *gpt = zalloc(sizeof(gpt_t));
+	gpt_header_t gpt_hdr_backup;
+	int res = sdmmc_storage_read(&emmc_storage, 0, 1, &mbr);
+	res |= sdmmc_storage_read(&emmc_storage, 1, sizeof(gpt_t) >> 9, gpt);
+
+	// Find USER partition.
+	u32 gpt_entry_idx = 0;
+	for (gpt_entry_idx = 0; gpt_entry_idx < gpt->header.num_part_ents; gpt_entry_idx++)
+		if (!memcmp(gpt->entries[gpt_entry_idx].name, (char[]) { 'U', 0, 'S', 0, 'E', 0, 'R', 0 }, 8))
+			break;
+
+	if (res || gpt_entry_idx >= gpt->header.num_part_ents)
+	{
+		s_printf(gui->txt_buf, "\n#FF0000 No USER partition...#\nPlease try again...\n");
+		lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
+		free(gpt);
+
+		return 1;
+	}
+
+	// Set new emuMMC size and USER size.
+	gpt->entries[gpt_entry_idx].lba_end = user_part.lba_end;
+
+	// A partitioned eMMC can have more partitions after USER and a hybrid MBR. That's all outside of the emuMMC.
+	gpt->header.num_part_ents = gpt_entry_idx + 1;
+	memset(&gpt->entries[gpt_entry_idx + 1], 0, sizeof(gpt_entry_t) * (128 - (gpt_entry_idx + 1)));
+	memset(mbr.partitions, 0, sizeof(mbr.partitions));
+	mbr.partitions[0].type                 = 0xEE;
+	mbr.partitions[0].start_sct_chs.sector = 2;
+	memset(&mbr.partitions[0].end_sct_chs, 0xFF, sizeof(mbr_chs_t));
+	mbr.partitions[0].start_sct            = 1;
+	mbr.partitions[0].size_sct             = resized_count - 1; // Exclude MBR sector.
+
+	// Update Main GPT.
+	gpt->header.alt_lba = resized_count - 1;
+	gpt->header.last_use_lba = resized_count - 34;
+	gpt->header.part_ents_crc32 = crc32_calc(0, (const u8 *)gpt->entries, sizeof(gpt_entry_t) * gpt->header.num_part_ents);
+	gpt->header.crc32 = 0; // Set to 0 for calculation.
+	gpt->header.crc32 = crc32_calc(0, (const u8 *)&gpt->header, gpt->header.size);
+
+	// Update Backup GPT.
+	memcpy(&gpt_hdr_backup, &gpt->header, sizeof(gpt_header_t));
+	gpt_hdr_backup.my_lba = resized_count - 1;
+	gpt_hdr_backup.alt_lba = 1;
+	gpt_hdr_backup.part_ent_lba = resized_count - 33;
+	gpt_hdr_backup.crc32 = 0; // Set to 0 for calculation.
+	gpt_hdr_backup.crc32 = crc32_calc(0, (const u8 *)&gpt_hdr_backup, gpt_hdr_backup.size);
+
+	// Write main GPT.
+	res |= _emummc_gpp_write(gpp, gpt->header.my_lba, sizeof(gpt_t) >> 9, gpt);
+
+	// Write backup GPT partition table.
+	res |= _emummc_gpp_write(gpp, gpt_hdr_backup.part_ent_lba, ((sizeof(gpt_entry_t) * 128) >> 9), gpt->entries);
+
+	// Write backup GPT header.
+	res |= _emummc_gpp_write(gpp, gpt_hdr_backup.my_lba, 1, &gpt_hdr_backup);
+
+	// Write MBR.
+	res |= _emummc_gpp_write(gpp, 0, 1, &mbr);
+
+	// Clear nand patrol.
+	res |= _emummc_clear_nand_patrol(gpp, gpt);
+
+	free(gpt);
+
+	if (res)
+	{
+		s_printf(gui->txt_buf, "\n#FF0000 Failed to write the GPT!#\nPlease try again...\n");
+		lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
+	}
+
+	return res;
+}
+
+static int _dump_emummc_file_part(emmc_tool_gui_t *gui, char *sd_path, sdmmc_storage_t *storage, const emmc_part_t *part, u32 resized_count, u8 drive)
 {
 	static const u32 FAT32_FILESIZE_LIMIT = 0xFFFFFFFF;
 	static const u32 SECTORS_TO_MIB_COEFF = 11;
 
 	u32 multipartSplitSize = 0xFE000000;
-	u32 totalSectors = part->lba_end - part->lba_start + 1;
+	u32 copySectors = part->lba_end - part->lba_start + 1;
+	u32 totalSectors = resized_count ? resized_count : copySectors;
 	u32 currPartIdx = 0;
 	u32 numSplitParts = 0;
 	int res = 0;
 	char *outFilename = sd_path;
 	u32 sdPathLen = strlen(sd_path);
+	FATFS *fs = emu_drive_get_fs(drive);
 
-	s_printf(gui->txt_buf, "#96FF00 SD Card free space:# %d MiB\n#96FF00 Total size:# %d MiB\n\n",
-		(u32)(sd_fs.free_clst * sd_fs.csize >> SECTORS_TO_MIB_COEFF),
+	s_printf(gui->txt_buf, "#96FF00 %s free space:# %d MiB\n#96FF00 Total size:# %d MiB\n\n",
+		drive == DRIVE_SD ? "SD Card" : "eMMC", (u32)(fs->free_clst * fs->csize >> SECTORS_TO_MIB_COEFF),
 		totalSectors >> SECTORS_TO_MIB_COEFF);
 	lv_label_ins_text(gui->label_info, LV_LABEL_POS_LAST, gui->txt_buf);
 	manual_system_maintenance(true);
@@ -164,7 +348,7 @@ static int _dump_emummc_file_part(emmc_tool_gui_t *gui, char *sd_path, sdmmc_sto
 	manual_system_maintenance(true);
 
 	// Check if the USER partition or the RAW eMMC fits the sd card free space.
-	if (totalSectors > (sd_fs.free_clst * sd_fs.csize))
+	if (totalSectors > (fs->free_clst * fs->csize))
 	{
 		s_printf(gui->txt_buf, "\n#FFDD00 Not enough free space for file based emuMMC!#\n");
 		lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
@@ -267,8 +451,21 @@ static int _dump_emummc_file_part(emmc_tool_gui_t *gui, char *sd_path, sdmmc_sto
 			return 1;
 		}
 
+		// The rest of a resized emuMMC only needs to be allocated. USER gets formatted.
+		if (!copySectors)
+		{
+			num = totalSectors;
+			if (numSplitParts)
+				num = MIN(num, (multipartSplitSize - bytesWritten) / EMMC_BLOCKSIZE);
+
+			totalSectors -= num;
+			bytesWritten += num * EMMC_BLOCKSIZE;
+
+			continue;
+		}
+
 		retryCount = 0;
-		num = MIN(totalSectors, NUM_SECTORS_PER_ITER);
+		num = MIN(copySectors, NUM_SECTORS_PER_ITER);
 
 		while (sdmmc_storage_read(storage, lba_curr, num, buf))
 		{
@@ -308,7 +505,7 @@ static int _dump_emummc_file_part(emmc_tool_gui_t *gui, char *sd_path, sdmmc_sto
 
 		if (res)
 		{
-			s_printf(gui->txt_buf, "\n#FF0000 Fatal error (%d) when writing to SD Card#\nPlease try again...\n", res);
+			s_printf(gui->txt_buf, "\n#FF0000 Fatal error (%d) when writing to %s#\nPlease try again...\n", res, drive == DRIVE_SD ? "SD Card" : "eMMC");
 			lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
 			manual_system_maintenance(true);
 
@@ -330,6 +527,7 @@ static int _dump_emummc_file_part(emmc_tool_gui_t *gui, char *sd_path, sdmmc_sto
 		}
 
 		lba_curr += num;
+		copySectors  -= num;
 		totalSectors -= num;
 		bytesWritten += num * EMMC_BLOCKSIZE;
 
@@ -353,7 +551,7 @@ static int _dump_emummc_file_part(emmc_tool_gui_t *gui, char *sd_path, sdmmc_sto
 	return 0;
 }
 
-void dump_emummc_file(emmc_tool_gui_t *gui)
+void dump_emummc_file(emmc_tool_gui_t *gui, u32 resized_count, u8 drive)
 {
 	int res = 1;
 	int base_len = 0;
@@ -368,17 +566,18 @@ void dump_emummc_file(emmc_tool_gui_t *gui)
 
 	manual_system_maintenance(true);
 
-	if (sd_mount())
+	// The boot storage gets the config and a file that tells the type.
+	if (boot_storage_mount() || emu_drive_mount(drive))
 	{
-		lv_label_set_text(gui->label_info, "#FFDD00 Failed to init SD!#");
+		lv_label_set_text(gui->label_info, drive == DRIVE_SD ? "#FFDD00 Failed to init SD!#" : "#FFDD00 Failed to mount eMMC!#");
 		goto out;
 	}
 
 	lv_label_set_text(gui->label_info, "Checking for available free space...");
 	manual_system_maintenance(true);
 
-	// Get SD Card free space for file based emuMMC.
-	f_getfree("", &sd_fs.free_clst, NULL);
+	// Get free space for file based emuMMC.
+	f_getfree(drive == DRIVE_SD ? "sd:" : "emmc:", &emu_drive_get_fs(drive)->free_clst, NULL);
 
 	if (emmc_initialize(false))
 	{
@@ -386,11 +585,20 @@ void dump_emummc_file(emmc_tool_gui_t *gui)
 		goto out;
 	}
 
+	u32 user_offset = 0;
+	if (resized_count && (!emummc_raw_derive_bis_keys() || _emummc_get_user_offset(gui, &user_offset)))
+	{
+		s_printf(gui->txt_buf, "#FFDD00 For formatting USER partition,#\n#FFDD00 BIS keys are needed!#\n");
+		lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
+		goto out;
+	}
+
 	int i = 0;
 	char sdPath[OUT_FILENAME_SZ];
 	// Create Restore folders, if they do not exist.
-	f_mkdir("emuMMC");
-	strcpy(sdPath, "emuMMC/SD");
+	const u32 drive_len = drive == DRIVE_SD ? strlen("sd:") : strlen("emmc:");
+	f_mkdir(drive == DRIVE_SD ? "sd:emuMMC" : "emmc:emuMMC");
+	strcpy(sdPath, drive == DRIVE_SD ? "sd:emuMMC/SD" : "emmc:emuMMC/EMMC");
 	base_len = strlen(sdPath);
 
 	for (int j = 0; j < 100; j++)
@@ -401,6 +609,8 @@ void dump_emummc_file(emmc_tool_gui_t *gui)
 	}
 
 	f_mkdir(sdPath);
+	f_mkdir("emuMMC");
+	f_mkdir(sdPath + drive_len);
 	strcat(sdPath, "/eMMC");
 	f_mkdir(sdPath);
 	strcat(sdPath, "/");
@@ -430,7 +640,7 @@ void dump_emummc_file(emmc_tool_gui_t *gui)
 		emmc_set_partition(i + 1);
 
 		strcat(sdPath, bootPart.name);
-		res = _dump_emummc_file_part(gui, sdPath, &emmc_storage, &bootPart);
+		res = _dump_emummc_file_part(gui, sdPath, &emmc_storage, &bootPart, 0, drive);
 
 		if (res)
 		{
@@ -465,7 +675,17 @@ void dump_emummc_file(emmc_tool_gui_t *gui)
 	lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, txt_buf);
 	manual_system_maintenance(true);
 
-	res = _dump_emummc_file_part(gui, sdPath, &emmc_storage, &rawPart);
+	if (resized_count)
+		rawPart.lba_end = user_offset - 1;
+
+	res = _dump_emummc_file_part(gui, sdPath, &emmc_storage, &rawPart, resized_count, drive);
+
+	if (!res && resized_count)
+	{
+		emummc_gpp_t gpp = { file_storage_init(gui->base_path), 0, drive };
+		res = gpp.files ? _emummc_resize_user(gui, &gpp, user_offset, resized_count) : 1;
+		file_storage_end(gpp.files);
+	}
 
 	if (res)
 		s_printf(txt_buf, "#FFDD00 Failed!#\n");
@@ -477,20 +697,19 @@ void dump_emummc_file(emmc_tool_gui_t *gui)
 
 out_failed:
 	timer = get_tmr_s() - timer;
-	emmc_end();
 
 	if (!res)
 	{
 		s_printf(txt_buf, "Time taken: %dm %ds.\nFinished!", timer / 60, timer % 60);
 		gui->base_path[strlen(gui->base_path) - 5] = '\0';
 		strcpy(sdPath, gui->base_path);
-		strcat(sdPath, "file_based");
+		strcat(sdPath, drive == DRIVE_SD ? "file_based" : "file_emmc_based");
 		FIL fp;
-		f_open(&fp, sdPath, FA_CREATE_ALWAYS | FA_WRITE);
+		f_open(&fp, sdPath + drive_len, FA_CREATE_ALWAYS | FA_WRITE);
 		f_close(&fp);
 
 		gui->base_path[strlen(gui->base_path) - 1] = 0;
-		save_emummc_cfg(0, 0, gui->base_path);
+		save_emummc_cfg(0, 0, gui->base_path + drive_len, drive);
 	}
 	else
 		s_printf(txt_buf, "Time taken: %dm %ds.", timer / 60, timer % 60);
@@ -500,10 +719,12 @@ out_failed:
 out:
 	free(txt_buf);
 	free(gui->base_path);
+	boot_storage_unmount();
 	sd_unmount();
+	emmc_end();
 }
 
-static int _dump_emummc_raw_part(emmc_tool_gui_t *gui, int active_part, int part_idx, u32 sd_part_off, emmc_part_t *part, u32 resized_count)
+static int _dump_emummc_raw_part(emmc_tool_gui_t *gui, int active_part, int part_idx, u32 sd_part_off, emmc_part_t *part, u32 resized_count, u8 drive)
 {
 	u32 num = 0;
 	u32 pct = 0;
@@ -534,21 +755,10 @@ static int _dump_emummc_raw_part(emmc_tool_gui_t *gui, int active_part, int part
 	if (resized_count)
 	{
 		// Get USER partition info.
-		LIST_INIT(gpt_parsed);
-		emmc_gpt_parse(&gpt_parsed);
-		emmc_part_t *user_part = emmc_part_find(&gpt_parsed, "USER");
-		if (!user_part)
-		{
-			s_printf(gui->txt_buf, "\n#FFDD00 USER partition not found!#\n");
-			lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
-			manual_system_maintenance(true);
-
+		if (_emummc_get_user_offset(gui, &user_offset))
 			return 1;
-		}
 
-		user_offset = user_part->lba_start;
 		part->lba_end = user_offset - 1;
-		emmc_gpt_free(&gpt_parsed);
 	}
 
 	u32 totalSectors = part->lba_end - part->lba_start + 1;
@@ -598,14 +808,14 @@ static int _dump_emummc_raw_part(emmc_tool_gui_t *gui, int active_part, int part
 
 		manual_system_maintenance(false);
 
-		// Write data to SD card.
+		// Write data to SD card or eMMC.
 		retryCount = 0;
-		while (sdmmc_storage_write(&sd_storage, sd_sector_off + lba_curr, num, buf))
+		while (_emu_drive_write(drive, sd_sector_off + lba_curr, num, buf))
 		{
 			s_printf(gui->txt_buf,
 				"\n#FFDD00 Error writing %d blocks @LBA %08X,#\n"
-				"#FFDD00 to SD (try %d). #",
-				num, lba_curr, ++retryCount);
+				"#FFDD00 to %s (try %d). #",
+				num, lba_curr, emu_drive_name(drive), ++retryCount);
 			lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
 			manual_system_maintenance(true);
 
@@ -647,7 +857,7 @@ static int _dump_emummc_raw_part(emmc_tool_gui_t *gui, int active_part, int part
 	manual_system_maintenance(true);
 
 	// Set partition type to emuMMC (0xE0).
-	if (active_part == 2)
+	if (active_part == 2 && drive == DRIVE_SD)
 	{
 		mbr_t mbr;
 		sdmmc_storage_read(&sd_storage, 0, 1, &mbr);
@@ -657,108 +867,9 @@ static int _dump_emummc_raw_part(emmc_tool_gui_t *gui, int active_part, int part
 
 	if (resized_count)
 	{
-		lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, "Done!\n");
+		const emummc_gpp_t gpp = { NULL, sd_sector_off, drive };
 
-		// Calculate USER size and set it for FatFS.
-		u32 user_sectors = resized_count - user_offset - 33;
-		user_sectors = ALIGN_DOWN(user_sectors, 0x20); // Align down to cluster size.
-		disk_set_info(DRIVE_EMU, SET_SECTOR_COUNT, &user_sectors);
-
-		// Initialize BIS for emuMMC. BIS keys should be already in place.
-		emmc_part_t user_part = {0};
-		user_part.lba_start = user_offset;
-		user_part.lba_end = user_offset + user_sectors - 1;
-		strcpy(user_part.name, "USER");
-		nx_emmc_bis_init(&user_part, true, sd_sector_off);
-
-		s_printf(gui->txt_buf, "Formatting USER... ");
-		lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
-		manual_system_maintenance(true);
-
-		// Format USER partition as FAT32 with 16KB cluster and PRF2SAFE.
-		u8 *buff = malloc(SZ_4M);
-		int mkfs_error = f_mkfs("emu:", FM_FAT32 | FM_SFD | FM_PRF2, 16384, buff, SZ_4M);
-		free(buff);
-
-		// Mount sd card back.
-		sd_mount();
-
-		if (mkfs_error)
-		{
-			s_printf(gui->txt_buf, "#FF0000 Failed (%d)!#\nPlease try again...\n", mkfs_error);
-			lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
-
-			return 1;
-		}
-		lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, "Done!\n");
-
-		// Flush BIS cache, deinit, clear BIS keys slots and reinstate SBK.
-		nx_emmc_bis_end();
-		hos_bis_keys_clear();
-
-		s_printf(gui->txt_buf, "Writing new GPT... ");
-		lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
-		manual_system_maintenance(true);
-
-		// Read MBR, GPT and backup GPT.
-		mbr_t mbr;
-		gpt_t *gpt = zalloc(sizeof(gpt_t));
-		gpt_header_t gpt_hdr_backup;
-		sdmmc_storage_read(&emmc_storage, 0, 1, &mbr);
-		sdmmc_storage_read(&emmc_storage, 1, sizeof(gpt_t) >> 9, gpt);
-		sdmmc_storage_read(&emmc_storage, gpt->header.alt_lba, 1, &gpt_hdr_backup);
-
-		// Find USER partition.
-		u32 gpt_entry_idx = 0;
-		for (gpt_entry_idx = 0; gpt_entry_idx < gpt->header.num_part_ents; gpt_entry_idx++)
-			if (!memcmp(gpt->entries[gpt_entry_idx].name, (char[]) { 'U', 0, 'S', 0, 'E', 0, 'R', 0 }, 8))
-				break;
-
-		if (gpt_entry_idx >= gpt->header.num_part_ents)
-		{
-			s_printf(gui->txt_buf, "\n#FF0000 No USER partition...#\nPlease try again...\n");
-			lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
-			free(gpt);
-
-			return 1;
-		}
-
-		// Set new emuMMC size and USER size.
-		mbr.partitions[0].size_sct = resized_count - 1; // Exclude MBR sector.
-		gpt->entries[gpt_entry_idx].lba_end = user_part.lba_end;
-
-		// Update Main GPT.
-		gpt->header.alt_lba = resized_count - 1;
-		gpt->header.last_use_lba = resized_count - 34;
-		gpt->header.part_ents_crc32 = crc32_calc(0, (const u8 *)gpt->entries, sizeof(gpt_entry_t) * gpt->header.num_part_ents);
-		gpt->header.crc32 = 0; // Set to 0 for calculation.
-		gpt->header.crc32 = crc32_calc(0, (const u8 *)&gpt->header, gpt->header.size);
-
-		// Update Backup GPT.
-		memcpy(&gpt_hdr_backup, &gpt->header, sizeof(gpt_header_t));
-		gpt_hdr_backup.my_lba = resized_count - 1;
-		gpt_hdr_backup.alt_lba = 1;
-		gpt_hdr_backup.part_ent_lba = resized_count - 33;
-		gpt_hdr_backup.crc32 = 0; // Set to 0 for calculation.
-		gpt_hdr_backup.crc32 = crc32_calc(0, (const u8 *)&gpt_hdr_backup, gpt_hdr_backup.size);
-
-		// Write main GPT.
-		sdmmc_storage_write(&sd_storage, sd_sector_off + gpt->header.my_lba, sizeof(gpt_t) >> 9, gpt);
-
-		// Write backup GPT partition table.
-		sdmmc_storage_write(&sd_storage, sd_sector_off + gpt_hdr_backup.part_ent_lba, ((sizeof(gpt_entry_t) * 128) >> 9), gpt->entries);
-
-		// Write backup GPT header.
-		sdmmc_storage_write(&sd_storage, sd_sector_off + gpt_hdr_backup.my_lba, 1, &gpt_hdr_backup);
-
-		// Write MBR.
-		sdmmc_storage_write(&sd_storage, sd_sector_off, 1, &mbr);
-
-		// Clear nand patrol.
-		memset(buf, 0, EMMC_BLOCKSIZE);
-		sdmmc_storage_write(&sd_storage, sd_part_off + NAND_PATROL_SECTOR, 1, buf);
-
-		free(gpt);
+		return _emummc_resize_user(gui, &gpp, user_offset, resized_count);
 	}
 
 	return 0;
@@ -776,8 +887,13 @@ int emummc_raw_derive_bis_keys()
 	emmc_set_partition(EMMC_GPP);
 	LIST_INIT(gpt);
 	emmc_gpt_parse(&gpt);
-	emmc_part_t *cal0_part = emmc_part_find(&gpt, "PRODINFO"); // check if null
-	nx_emmc_bis_init(cal0_part, false, 0);
+	emmc_part_t *cal0_part = emmc_part_find(&gpt, "PRODINFO");
+	if (!cal0_part) // HOS was removed from eMMC.
+	{
+		emmc_gpt_free(&gpt);
+		goto error;
+	}
+	nx_emmc_bis_init(cal0_part, false, NULL, 0);
 	nx_emmc_bis_read(0, 0x40, cal0_buff);
 	nx_emmc_bis_end();
 	emmc_gpt_free(&gpt);
@@ -823,7 +939,7 @@ error:
 	return 1;
 }
 
-void dump_emummc_raw(emmc_tool_gui_t *gui, int part_idx, u32 sector_start, u32 resized_count)
+void dump_emummc_raw(emmc_tool_gui_t *gui, int part_idx, u32 sector_start, u32 resized_count, u8 drive)
 {
 	int res = 1;
 	u32 timer = 0;
@@ -837,9 +953,16 @@ void dump_emummc_raw(emmc_tool_gui_t *gui, int part_idx, u32 sector_start, u32 r
 
 	manual_system_maintenance(true);
 
-	if (sd_mount())
+	if (drive == DRIVE_SD && sd_mount() && !sd_get_card_initialized())
 	{
 		lv_label_set_text(gui->label_info, "#FFDD00 Failed to init SD!#");
+		goto out;
+	}
+
+	// It gets the config and a file that tells the type.
+	if (boot_storage_mount())
+	{
+		lv_label_set_text(gui->label_info, "#FFDD00 Failed to mount boot storage!#");
 		goto out;
 	}
 
@@ -853,7 +976,6 @@ void dump_emummc_raw(emmc_tool_gui_t *gui, int part_idx, u32 sector_start, u32 r
 	{
 		s_printf(gui->txt_buf, "#FFDD00 For formatting USER partition,#\n#FFDD00 BIS keys are needed!#\n");
 		lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, gui->txt_buf);
-		emmc_end();
 		goto out;
 	}
 
@@ -861,7 +983,7 @@ void dump_emummc_raw(emmc_tool_gui_t *gui, int part_idx, u32 sector_start, u32 r
 	char sdPath[OUT_FILENAME_SZ];
 	// Create Restore folders, if they do not exist.
 	f_mkdir("emuMMC");
-	s_printf(sdPath, "emuMMC/RAW%d", part_idx);
+	s_printf(sdPath, drive == DRIVE_SD ? "emuMMC/RAW%d" : "emuMMC/RAW_EMMC%d", part_idx);
 	f_mkdir(sdPath);
 	strcat(sdPath, "/");
 	strcpy(gui->base_path, sdPath);
@@ -876,7 +998,7 @@ void dump_emummc_raw(emmc_tool_gui_t *gui, int part_idx, u32 sector_start, u32 r
 
 	// Clear partition start.
 	memset((u8 *)MIXD_BUF_ALIGNED, 0, SZ_16M);
-	sdmmc_storage_write(&sd_storage, sector_start - 0x8000, 0x8000, (u8 *)MIXD_BUF_ALIGNED);
+	_emu_drive_write(drive, sector_start - 0x8000, 0x8000, (u8 *)MIXD_BUF_ALIGNED);
 
 	for (i = 0; i < 2; i++)
 	{
@@ -894,7 +1016,7 @@ void dump_emummc_raw(emmc_tool_gui_t *gui, int part_idx, u32 sector_start, u32 r
 		emmc_set_partition(i + 1);
 
 		strcat(sdPath, bootPart.name);
-		res = _dump_emummc_raw_part(gui, i, part_idx, sector_start, &bootPart, 0);
+		res = _dump_emummc_raw_part(gui, i, part_idx, sector_start, &bootPart, 0, drive);
 
 		if (res)
 		{
@@ -928,7 +1050,7 @@ void dump_emummc_raw(emmc_tool_gui_t *gui, int part_idx, u32 sector_start, u32 r
 		lv_label_ins_text(gui->label_log, LV_LABEL_POS_LAST, txt_buf);
 		manual_system_maintenance(true);
 
-		res = _dump_emummc_raw_part(gui, 2, part_idx, sector_start, &rawPart, resized_count);
+		res = _dump_emummc_raw_part(gui, 2, part_idx, sector_start, &rawPart, resized_count, drive);
 
 		if (res)
 			s_printf(txt_buf, "#FFDD00 Failed!#\n");
@@ -941,20 +1063,19 @@ void dump_emummc_raw(emmc_tool_gui_t *gui, int part_idx, u32 sector_start, u32 r
 
 out_failed:
 	timer = get_tmr_s() - timer;
-	emmc_end();
 
 	if (!res)
 	{
 		s_printf(txt_buf, "Time taken: %dm %ds.\nFinished!", timer / 60, timer % 60);
 		strcpy(sdPath, gui->base_path);
-		strcat(sdPath, "raw_based");
+		strcat(sdPath, drive == DRIVE_SD ? "raw_based" : "raw_emmc_based");
 		FIL fp;
 		f_open(&fp, sdPath, FA_CREATE_ALWAYS | FA_WRITE);
 		f_write(&fp, &sector_start, 4, NULL);
 		f_close(&fp);
 
 		gui->base_path[strlen(gui->base_path) - 1] = 0;
-		save_emummc_cfg(part_idx, sector_start, gui->base_path);
+		save_emummc_cfg(part_idx, sector_start, gui->base_path, drive);
 	}
 	else
 		s_printf(txt_buf, "Time taken: %dm %ds.", timer / 60, timer % 60);
@@ -964,5 +1085,7 @@ out_failed:
 out:
 	free(txt_buf);
 	free(gui->base_path);
+	boot_storage_unmount();
 	sd_unmount();
+	emmc_end();
 }

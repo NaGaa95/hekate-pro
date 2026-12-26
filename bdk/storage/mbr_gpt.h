@@ -81,4 +81,13 @@ typedef struct _gpt_t
 	gpt_entry_t  entries[128];
 } gpt_t;
 
+bool mbr_has_gpt(const mbr_t *mbr);
+
+// The string needs space for 37 characters.
+void gpt_get_name(char *name, const gpt_entry_t *entry);
+void gpt_set_name(gpt_entry_t *entry, const char *name);
+
+// Finds the next entry whose name starts with this one. Use -1 as prev to start. Returns -1 if there is none.
+s32  gpt_find_part(const gpt_t *gpt, const char *name, s32 prev);
+
 #endif

@@ -26,6 +26,7 @@
 #include <ianos/ianos.h>
 #include <libs/compr/blz.h>
 #include <libs/fatfs/ff.h>
+#include <storage/boot_storage.h>
 
 #include "frontend/fe_emmc_tools.h"
 #include "frontend/gui.h"
@@ -68,8 +69,8 @@ create_dir:
 	if (!path)
 		return emmc_sn;
 
-	// Create main folder.
-	strcpy(path, "backup");
+	// Create main folder. The boot storage is used if there is no SD card.
+	strcpy(path, sd_get_card_mounted() ? "sd:backup" : "backup");
 	f_mkdir(path);
 
 	// Create eMMC S/N folder.
@@ -87,6 +88,17 @@ create_dir:
 	strcat(path, filename); // Can be a null-terminator.
 
 	return emmc_sn;
+}
+
+int dumps_mount()
+{
+	return sd_mount() ? boot_storage_mount() : 0;
+}
+
+void dumps_unmount()
+{
+	sd_unmount();
+	boot_storage_unmount();
 }
 
 // This is a safe and unused DRAM region for our payloads.
@@ -121,12 +133,12 @@ lv_res_t launch_payload(lv_obj_t *list)
 	strcpy(path,"bootloader/payloads/");
 	strcat(path, filename);
 
-	if (sd_mount())
+	if (boot_storage_mount())
 		goto out;
 
 	// Read payload.
 	u32 size = 0;
-	void *buf = sd_file_read(path, &size);
+	void *buf = boot_storage_file_read(path, &size);
 	if (!buf)
 	{
 		EPRINTFARGS("Payload file is missing!\n(%s)", path);
@@ -142,7 +154,9 @@ lv_res_t launch_payload(lv_obj_t *list)
 		goto out;
 	}
 
+	boot_storage_end();
 	sd_end();
+	emmc_end();
 
 	// Copy the payload to our chosen address.
 	memcpy((void *)RCM_PAYLOAD_ADDR, buf, size);
@@ -157,7 +171,7 @@ lv_res_t launch_payload(lv_obj_t *list)
 	(*payload_ptr)();
 
 out:
-	sd_unmount();
+	boot_storage_unmount();
 
 	return LV_RES_OK;
 }
@@ -424,14 +438,14 @@ void nyx_init_load_res()
 	// Show exception errors if any.
 	_show_errors(SD_NO_ERROR);
 
-	// Try 2 times to mount SD card.
-	if (sd_mount())
+	// Try 2 times to mount the boot storage.
+	if (boot_storage_mount())
 	{
 		// Restore speed to SDR104.
 		sd_end();
 
 		// Retry.
-		if (sd_mount())
+		if (boot_storage_mount())
 			_show_errors(SD_MOUNT_ERROR); // Fatal.
 	}
 
@@ -488,7 +502,7 @@ void nyx_init_load_res()
 	nyx_load_bg_icons();
 
 	// Unmount FAT partition.
-	sd_unmount();
+	boot_storage_unmount();
 }
 
 void ipl_main()

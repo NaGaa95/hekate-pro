@@ -28,7 +28,11 @@ typedef enum {
 	DRIVE_RAM  = 1,
 	DRIVE_EMMC = 2,
 	DRIVE_BIS  = 3,
-	DRIVE_EMU  = 4
+	DRIVE_EMU  = 4,
+	DRIVE_BOOT1     = 5, // eMMC BOOT1.
+	DRIVE_BOOT1_1MB = 6, // eMMC BOOT1, at an offset of 1MB.
+	DRIVE_SFD       = 7, // Any part of a storage, for formatting. Nyx only.
+	DRIVE_EMUSD     = 8  // Bootloader only.
 } DDRIVE;
 
 

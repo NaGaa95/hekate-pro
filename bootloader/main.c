@@ -31,6 +31,8 @@
 #include <libs/compr/blz.h>
 #include <libs/fatfs/ff.h>
 #include "storage/emummc.h"
+#include "storage/emusd.h"
+#include <storage/boot_storage.h>
 
 #include "frontend/fe_tools.h"
 #include "frontend/fe_info.h"
@@ -125,7 +127,7 @@ bool is_ipl_updated(void *buf, u32 size, const char *path, bool force)
 		if (size && !is_valid_old && memcmp((u8 *)(IPL_LOAD_ADDR + VERSION_RCFG_OFF), (u8 *)(buf + VERSION_RCFG_OFF), sizeof(rsvd_cfg_t)))
 		{
 			memcpy((u8 *)(buf + VERSION_RCFG_OFF), (u8 *)(IPL_LOAD_ADDR + VERSION_RCFG_OFF), sizeof(rsvd_cfg_t));
-			sd_save_to_file(buf, size, path);
+			boot_storage_save_to_file(buf, size, path);
 		}
 
 		if (byte_swap_32(update_ft->version) > byte_swap_32(ipl_ver.version))
@@ -142,7 +144,7 @@ bool is_ipl_updated(void *buf, u32 size, const char *path, bool force)
 		memcpy(&tmp_cfg, (u8 *)(reloc->start + PATCHED_RELOC_SZ), sizeof(boot_cfg_t));
 		memset((u8 *)(reloc->start + PATCHED_RELOC_SZ), 0, sizeof(boot_cfg_t));
 
-		sd_save_to_file((u8 *)reloc->start, reloc->end - reloc->start, path);
+		boot_storage_save_to_file((u8 *)reloc->start, reloc->end - reloc->start, path);
 
 		// Restore boot storage configuration.
 		memcpy((u8 *)(reloc->start + PATCHED_RELOC_SZ), &tmp_cfg, sizeof(boot_cfg_t));
@@ -159,7 +161,7 @@ static void _launch_payload(char *path, bool update, bool clear_screen)
 
 	// Read payload.
 	u32 size = 0;
-	void *buf = sd_file_read(path, &size);
+	void *buf = boot_storage_file_read(path, &size);
 	if (!buf)
 	{
 		gfx_con.mute = false;
@@ -180,7 +182,9 @@ static void _launch_payload(char *path, bool update, bool clear_screen)
 		goto out;
 	}
 
+	boot_storage_end();
 	sd_end();
+	emmc_end();
 
 	// Copy the payload to our chosen address.
 	memcpy((void *)RCM_PAYLOAD_ADDR, buf, size);
@@ -228,8 +232,8 @@ static void _launch_payloads()
 	gfx_clear_grey(0x1B);
 	gfx_con_setpos(0, 0);
 
-	if (sd_mount())
-		goto failed_sd_mount;
+	if (boot_storage_mount())
+		goto failed_boot_storage_mount;
 
 	ments = (ment_t *)malloc(sizeof(ment_t) * (max_entries + 3));
 
@@ -272,7 +276,7 @@ static void _launch_payloads()
 			free(ments);
 			free(dir);
 			free(filelist);
-			sd_end();
+			boot_storage_end();
 
 			return;
 		}
@@ -288,11 +292,11 @@ static void _launch_payloads()
 		_launch_payload(dir, false, true);
 	}
 
-failed_sd_mount:
+failed_boot_storage_mount:
 	free(dir);
 	free(ments);
 	free(filelist);
-	sd_end();
+	boot_storage_end();
 
 	btn_wait();
 }
@@ -302,6 +306,7 @@ static void _launch_ini_list()
 	u8 max_entries = 61;
 	char *special_path = NULL;
 	char *emummc_path  = NULL;
+	char *emusd_path   = NULL;
 	ment_t *ments      = NULL;
 	ini_sec_t *cfg_sec = NULL;
 
@@ -310,7 +315,7 @@ static void _launch_ini_list()
 	gfx_clear_grey(0x1B);
 	gfx_con_setpos(0, 0);
 
-	if (sd_mount())
+	if (boot_storage_mount())
 		goto parse_failed;
 
 	// Check that ini files exist and parse them.
@@ -366,11 +371,19 @@ static void _launch_ini_list()
 					h_cfg.emummc_force_disable = atoi(kv->val);
 				else if (!strcmp("emupath", kv->key))
 					emummc_path = kv->val;
+				else if (!strcmp("emusdpath", kv->key))
+					emusd_path = kv->val;
 			}
 
 			if (emummc_path && !emummc_set_path(emummc_path))
 			{
 				EPRINTF("emupath is wrong!");
+				goto wrong_emupath;
+			}
+
+			if (emusd_path && !emusd_set_path(emusd_path))
+			{
+				EPRINTF("emusdpath is wrong!");
 				goto wrong_emupath;
 			}
 		}
@@ -413,10 +426,11 @@ parse_failed:
 		hos_launch(cfg_sec);
 
 wrong_emupath:
-		if (emummc_path)
+		if (emummc_path || emusd_path)
 		{
-			sd_mount();
-			emummc_load_cfg(); // Reload emuMMC config in case of emupath.
+			boot_storage_mount();
+			emummc_load_cfg(); // Reload emuMMC/emuSD config in case of emupath/emusdpath.
+			emusd_load_cfg();
 		}
 	}
 
@@ -431,6 +445,7 @@ static void _launch_config()
 	u8 max_entries = 61;
 	char *special_path = NULL;
 	char *emummc_path  = NULL;
+	char *emusd_path   = NULL;
 
 	ment_t *ments      = NULL;
 	ini_sec_t *cfg_sec = NULL;
@@ -440,11 +455,12 @@ static void _launch_config()
 	gfx_clear_grey(0x1B);
 	gfx_con_setpos(0, 0);
 
-	if (sd_mount())
+	if (boot_storage_mount())
 		goto parse_failed;
 
-	// Load emuMMC configuration.
+	// Load emuMMC/emuSD configuration.
 	emummc_load_cfg();
+	emusd_load_cfg();
 
 	// Parse main configuration.
 	ini_parse(&ini_sections, "bootloader/hekate_ipl.ini", false);
@@ -511,6 +527,8 @@ static void _launch_config()
 				h_cfg.emummc_force_disable = atoi(kv->val);
 			if (!strcmp("emupath", kv->key))
 				emummc_path = kv->val;
+			if (!strcmp("emusdpath", kv->key))
+				emusd_path = kv->val;
 		}
 
 		if (emummc_path && !emummc_set_path(emummc_path))
@@ -518,12 +536,18 @@ static void _launch_config()
 			EPRINTF("emupath is wrong!");
 			goto wrong_emupath;
 		}
+
+		if (emusd_path && !emusd_set_path(emusd_path))
+		{
+			EPRINTF("emusdpath is wrong!");
+			goto wrong_emupath;
+		}
 	}
 
 	if (!cfg_sec)
 	{
 		free(ments);
-		sd_end();
+		boot_storage_end();
 		return;
 	}
 
@@ -558,15 +582,16 @@ parse_failed:
 		hos_launch(cfg_sec);
 
 wrong_emupath:
-		if (emummc_path)
+		if (emummc_path || emusd_path)
 		{
-			sd_mount();
-			emummc_load_cfg(); // Reload emuMMC config in case of emupath.
+			boot_storage_mount();
+			emummc_load_cfg(); // Reload emuMMC/emuSD config in case of emupath/emusdpath.
+			emusd_load_cfg();
 		}
 	}
 
 out:
-	sd_end();
+	boot_storage_end();
 
 	free(ments);
 
@@ -579,11 +604,13 @@ out:
 
 static void _nyx_load_run()
 {
-	u8 *nyx = sd_file_read("bootloader/sys/nyx.bin", NULL);
+	u8 *nyx = boot_storage_file_read("bootloader/sys/nyx.bin", NULL);
 	if (!nyx)
 		return;
 
+	boot_storage_end();
 	sd_end();
+	emmc_end();
 
 	render_static_bootlogo();
 	display_backlight_brightness(h_cfg.backlight, 1000);
@@ -654,11 +681,11 @@ static void _nyx_load_run()
 
 void launch_nyx()
 {
-	sd_mount();
+	boot_storage_mount();
 	_nyx_load_run();
 }
 
-static ini_sec_t *_get_ini_sec_from_id(ini_sec_t *ini_sec, char **bootlogoCustomEntry, char **emummc_path)
+static ini_sec_t *_get_ini_sec_from_id(ini_sec_t *ini_sec, char **bootlogoCustomEntry, char **emummc_path, char **emusd_path)
 {
 	ini_sec_t *cfg_sec = NULL;
 
@@ -673,6 +700,8 @@ static ini_sec_t *_get_ini_sec_from_id(ini_sec_t *ini_sec, char **bootlogoCustom
 		}
 		if (!strcmp("emupath", kv->key))
 			*emummc_path = kv->val;
+		else if (!strcmp("emusdpath", kv->key))
+			*emusd_path = kv->val;
 		else if (!strcmp("logopath", kv->key))
 			*bootlogoCustomEntry = kv->val;
 		else if (!strcmp("emummc_force_disable", kv->key))
@@ -681,6 +710,7 @@ static ini_sec_t *_get_ini_sec_from_id(ini_sec_t *ini_sec, char **bootlogoCustom
 	if (!cfg_sec)
 	{
 		*emummc_path               = NULL;
+		*emusd_path                = NULL;
 		*bootlogoCustomEntry       = NULL;
 		h_cfg.emummc_force_disable = false;
 	}
@@ -735,6 +765,7 @@ static void _auto_launch()
 	u32 boot_entry_id         = 0;
 	ini_sec_t *cfg_sec        = NULL;
 	char *emummc_path         = NULL;
+	char *emusd_path          = NULL;
 	char *bootlogoCustomEntry = NULL;
 	bool  config_entry_found  = false;
 
@@ -748,8 +779,9 @@ static void _auto_launch()
 	LIST_INIT(ini_sections);
 	LIST_INIT(ini_list_sections);
 
-	// Load emuMMC configuration.
+	// Load emuMMC/emuSD configuration.
 	emummc_load_cfg();
+	emusd_load_cfg();
 
 	// Parse hekate main configuration.
 	if (ini_parse(&ini_sections, "bootloader/hekate_ipl.ini", false))
@@ -805,7 +837,7 @@ static void _auto_launch()
 			}
 
 			if (boot_from_id)
-				cfg_sec = _get_ini_sec_from_id(ini_sec, &bootlogoCustomEntry, &emummc_path);
+				cfg_sec = _get_ini_sec_from_id(ini_sec, &bootlogoCustomEntry, &emummc_path, &emusd_path);
 			else if (h_cfg.autoboot == boot_entry_id && config_entry_found)
 			{
 				cfg_sec = ini_sec;
@@ -815,6 +847,8 @@ static void _auto_launch()
 						bootlogoCustomEntry = kv->val;
 					else if (!strcmp("emupath", kv->key))
 						emummc_path = kv->val;
+					else if (!strcmp("emusdpath", kv->key))
+						emusd_path = kv->val;
 					else if (!strcmp("emummc_force_disable", kv->key))
 						h_cfg.emummc_force_disable = atoi(kv->val);
 					else if (!strcmp("bootwait", kv->key))
@@ -851,7 +885,7 @@ static void _auto_launch()
 				continue;
 
 			if (boot_from_id)
-				cfg_sec = _get_ini_sec_from_id(ini_sec_list, &bootlogoCustomEntry, &emummc_path);
+				cfg_sec = _get_ini_sec_from_id(ini_sec_list, &bootlogoCustomEntry, &emummc_path, &emusd_path);
 			else if (h_cfg.autoboot == boot_entry_id)
 			{
 				h_cfg.emummc_force_disable = false;
@@ -862,6 +896,8 @@ static void _auto_launch()
 						bootlogoCustomEntry = kv->val;
 					else if (!strcmp("emupath", kv->key))
 						emummc_path = kv->val;
+					else if (!strcmp("emusdpath", kv->key))
+						emusd_path = kv->val;
 					else if (!strcmp("emummc_force_disable", kv->key))
 						h_cfg.emummc_force_disable = atoi(kv->val);
 					else if (!strcmp("bootwait", kv->key))
@@ -892,11 +928,11 @@ skip_list:
 
 		// Check if user set custom logo path at the boot entry.
 		if (bootlogoCustomEntry)
-			bitmap = (u8 *)sd_file_read(bootlogoCustomEntry, &fsize);
+			bitmap = (u8 *)boot_storage_file_read(bootlogoCustomEntry, &fsize);
 
 		// Custom entry bootlogo not found, trying default custom one.
 		if (!bitmap)
-			bitmap = (u8 *)sd_file_read("bootloader/bootlogo.bmp", &fsize);
+			bitmap = (u8 *)boot_storage_file_read("bootloader/bootlogo.bmp", &fsize);
 
 		if (bitmap)
 		{
@@ -984,13 +1020,21 @@ skip_list:
 			goto wrong_emupath;
 		}
 
+		if (emusd_path && !emusd_set_path(emusd_path))
+		{
+			gfx_con.mute = false;
+			EPRINTF("emusdpath is wrong!");
+			goto wrong_emupath;
+		}
+
 		hos_launch(cfg_sec);
 
 wrong_emupath:
-		if (emummc_path || b_cfg.boot_cfg & BOOT_CFG_TO_EMUMMC)
+		if (emummc_path || emusd_path || b_cfg.boot_cfg & BOOT_CFG_TO_EMUMMC)
 		{
-			sd_mount();
-			emummc_load_cfg(); // Reload emuMMC config in case of emupath.
+			boot_storage_mount();
+			emummc_load_cfg(); // Reload emuMMC/emuSD config in case of emupath/emusdpath.
+			emusd_load_cfg();
 		}
 
 error:
@@ -1120,13 +1164,13 @@ static void _show_errors()
 			WPRINTF("L4T Kernel panic occurred!\n");
 			if (!(h_cfg.errors & ERR_SD_BOOT_EN))
 			{
-				if (!sd_save_to_file((void *)PSTORE_ADDR, PSTORE_SZ, "L4T_panic.bin"))
+				if (!boot_storage_save_to_file((void *)PSTORE_ADDR, PSTORE_SZ, "L4T_panic.bin"))
 					WPRINTF("PSTORE saved to L4T_panic.bin");
 				pstore_buf_t *buf = (pstore_buf_t *)(PSTORE_ADDR + PSTORE_LOG_OFFSET);
 				if (buf->sig == PSTORE_RAM_SIG && buf->size && buf->size < 0x80000)
 				{
 					u32 log_offset = PSTORE_ADDR + PSTORE_LOG_OFFSET + sizeof(pstore_buf_t);
-					if (!sd_save_to_file((void *)log_offset, buf->size, "L4T_panic.txt"))
+					if (!boot_storage_save_to_file((void *)log_offset, buf->size, "L4T_panic.txt"))
 						WPRINTF("Log saved to L4T_panic.txt");
 				}
 			}
@@ -1465,8 +1509,8 @@ void ipl_main()
 	// Overclock BPMP.
 	bpmp_clk_rate_set(h_cfg.t210b01 ? ipl_ver.rcfg.bclk_t210b01 : ipl_ver.rcfg.bclk_t210);
 
-	// Mount SD Card.
-	if (sd_mount())
+	// Mount boot storage.
+	if (boot_storage_mount())
 		h_cfg.errors |= ERR_SD_BOOT_EN;
 
 	// Check if watchdog was fired previously.
@@ -1512,8 +1556,8 @@ skip_lp0_minerva_config:
 		_auto_launch();
 	}
 
-	// Failed to launch Nyx, unmount SD Card.
-	sd_end();
+	// Failed to launch Nyx, unmount boot storage.
+	boot_storage_end();
 
 	// Set ram to a freq that doesn't need periodic training.
 	minerva_change_freq(FREQ_800);

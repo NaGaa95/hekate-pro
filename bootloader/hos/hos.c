@@ -28,6 +28,8 @@
 #include "../frontend/fe_tools.h"
 #include "../config.h"
 #include "../storage/emummc.h"
+#include "../storage/emusd.h"
+#include <storage/boot_storage.h>
 
 //#define DPRINTF(...) gfx_printf(__VA_ARGS__)
 #define DPRINTF(...)
@@ -354,7 +356,7 @@ static int _hos_keygen(pkg1_eks_t *eks, u32 mkey, tsec_ctxt_t *tsec_ctxt, bool s
 		 */
 
 		// Use custom TSEC Hovi Keygen firmware.
-		tsec_ctxt->fw = sd_file_read("bootloader/sys/thk.bin", NULL);
+		tsec_ctxt->fw = boot_storage_file_read("bootloader/sys/thk.bin", NULL);
 		if (!tsec_ctxt->fw)
 		{
 			_hos_crit_error("Failed to load thk.bin");
@@ -730,8 +732,15 @@ void hos_launch(ini_sec_t *cfg)
 		goto error;
 	}
 
+	// Initialize emuSD, or the SD card. The latter is optional, stock can boot without one.
+	if (emusd_mount() && emusd_is_enabled())
+	{
+		_hos_crit_error("Failed to init emuSD.");
+		goto error;
+	}
+
 	// Check if SD Card is GPT.
-	if (sd_is_gpt())
+	if (emusd_get_fs()->part_type)
 	{
 		_hos_crit_error("SD has GPT only! Run Fix Hybrid MBR!");
 		goto error;
@@ -763,20 +772,22 @@ void hos_launch(ini_sec_t *cfg)
 	mkey = ctxt.pkg1_id->mkey;
 
 	bool emummc_enabled = emu_cfg.enabled && !h_cfg.emummc_force_disable;
+	bool emusd_enabled  = emusd_is_enabled();
 
-	// Enable emummc patching.
-	if (emummc_enabled)
+	// Enable emummc patching. It also takes care of the emuSD.
+	if (emummc_enabled || emusd_enabled)
 	{
 		if (ctxt.stock)
 		{
-			_hos_crit_error("Stock emuMMC is not supported yet!");
+			_hos_crit_error("Stock emuMMC/emuSD is not supported yet!");
 			goto error;
 		}
 
 		ctxt.patch_krn_proc_id = true; // Set kernel process id patching in case of no pkg3.
 		hos_config_kip1patch(&ctxt, "emummc");
 	}
-	else if (!emu_cfg.enabled && ctxt.emummc_forced)
+
+	if (!emu_cfg.enabled && ctxt.emummc_forced)
 	{
 		_hos_crit_error("emuMMC is forced but not enabled!");
 		goto error;
@@ -854,7 +865,7 @@ void hos_launch(ini_sec_t *cfg)
 		}
 
 		// Unpack PK11.
-		if (h_cfg.t210b01 || (mkey <= HOS_MKEY_VER_620 && !emummc_enabled))
+		if (h_cfg.t210b01 || (mkey <= HOS_MKEY_VER_620 && !emummc_enabled && !emusd_enabled))
 		{
 			// Skip T210B01 OEM header.
 			u32 pk1_offset = 0;
@@ -994,11 +1005,12 @@ void hos_launch(ini_sec_t *cfg)
 		pkg2_merge_kip(&kip1_info, (pkg2_kip1_t *)mki->kip1);
 
 	// Check if FS is compatible with exFAT and if 5.1.0 or 10.2.0.
-	if (!ctxt.stock && (sd_fs.fs_type == FS_EXFAT || mkey == HOS_MKEY_VER_500 || ctxt.pkg1_id->fuses == 13))
+	const bool sd_is_exfat = emusd_get_fs()->fs_type == FS_EXFAT;
+	if (!ctxt.stock && (sd_is_exfat || mkey == HOS_MKEY_VER_500 || ctxt.pkg1_id->fuses == 13))
 	{
 		bool exfat_compat = _get_fs_exfat_compatible(&kip1_info, &ctxt.exo_ctx.hos_revision);
 
-		if (sd_fs.fs_type == FS_EXFAT && !exfat_compat)
+		if (sd_is_exfat && !exfat_compat)
 		{
 			_hos_crit_error("SD Card is exFAT but installed HOS driver\nonly supports FAT32!");
 
@@ -1031,6 +1043,9 @@ void hos_launch(ini_sec_t *cfg)
 		config_exosphere(&ctxt, warmboot_base);
 
 	// Unmount SD card and eMMC.
+	emusd_unmount();
+	emummc_storage_close_files();
+	boot_storage_end();
 	sd_end();
 	emmc_end();
 
@@ -1131,7 +1146,10 @@ void hos_launch(ini_sec_t *cfg)
 
 error:
 	_free_launch_components(&ctxt);
+	emusd_unmount();
+	emummc_storage_close_files();
 	emmc_end();
+	boot_storage_mount();
 
 	EPRINTF("\nFailed to launch HOS!");
 }
