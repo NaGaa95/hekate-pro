@@ -312,6 +312,8 @@ static int _sdmmc_storage_handle_io_error(sdmmc_storage_t *storage, bool first_r
 		}
 		else if (storage->sdmmc->id == SDMMC_4)
 		{
+			const u32 partition = storage->partition;
+
 			emmc_error_count_increment(EMMC_ERROR_RW_FAIL);
 
 			if (first_reinit)
@@ -322,6 +324,10 @@ static int _sdmmc_storage_handle_io_error(sdmmc_storage_t *storage, bool first_r
 				if (res)
 					emmc_error_count_increment(EMMC_ERROR_INIT_FAIL);
 			}
+
+			// The user partition is selected now. Never retry an access on the wrong one.
+			if (!res && partition)
+				res = sdmmc_storage_set_mmc_partition(storage, partition);
 		}
 	}
 
