@@ -1175,11 +1175,8 @@ static int _xusb_issue_normal_trb(u8 *buf, u32 len, usb_dir_t direction)
 	if (direction == USB_DIR_OUT)
 		ep_idx = USB_EP_BULK_OUT;
 
-	int res = _xusb_queue_trb(ep_idx, &trb, EP_RING_DOORBELL);
-	if (!res)
-		usbd_xotg->wait_for_event_trb = XUSB_TRB_NORMAL;
-
-	return res;
+	// A control transfer can be in progress, so wait_for_event_trb must not change.
+	return _xusb_queue_trb(ep_idx, &trb, EP_RING_DOORBELL);
 }
 
 static int _xusb_issue_data_trb(u8 *buf, u32 len, usb_dir_t direction)
