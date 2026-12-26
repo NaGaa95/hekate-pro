@@ -44,7 +44,7 @@ static emmc_backup_buttons_t emmc_btn_ctxt;
 
 static void _create_window_backup_restore(emmcPartType_t type, const char* win_label)
 {
-	emmc_tool_gui_t emmc_tool_gui_ctxt;
+	emmc_tool_gui_t emmc_tool_gui_ctxt = { 0 };
 
 	emmc_tool_gui_ctxt.raw_emummc = emmc_btn_ctxt.raw_emummc;
 
