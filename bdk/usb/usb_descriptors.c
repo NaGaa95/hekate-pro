@@ -37,6 +37,24 @@ static usb_dev_descr_t usb_device_descriptor_ums =
 	.bNumConfigs     = 1
 };
 
+static usb_dev_descr_t usb_device_descriptor_ums_ss =
+{
+	.bLength         = 18,
+	.bDescriptorType = USB_DESCRIPTOR_DEVICE,
+	.bcdUSB          = 0x300,
+	.bDeviceClass    = 0x00,
+	.bDeviceSubClass = 0x00,
+	.bDeviceProtocol = 0x00,
+	.bMaxPacketSize  = 9, // 2 ^ 9: 512 bytes.
+	.idVendor        = 0x11EC,
+	.idProduct       = 0xA7E0,
+	.bcdDevice       = 0x0101,
+	.iManufacturer   = 1,
+	.iProduct        = 2,
+	.iSerialNumber   = 3,
+	.bNumConfigs     = 1
+};
+
 static usb_dev_qual_descr_t usb_device_qualifier_descriptor =
 {
 	.bLength          = 10,
@@ -88,6 +106,56 @@ static usb_cfg_simple_descr_t usb_configuration_descriptor_ums =
 	.endpoint[1].bmAttributes     = USB_EP_TYPE_BULK,
 	.endpoint[1].wMaxPacketSize   = 0x200,
 	.endpoint[1].bInterval        = 0x00
+};
+
+static usb_cfg_ss_descr_t usb_configuration_descriptor_ums_ss =
+{
+	/* Configuration descriptor structure */
+	.config.bLength                 = 9,
+	.config.bDescriptorType         = USB_DESCRIPTOR_CONFIGURATION,
+	.config.wTotalLength            = sizeof(usb_cfg_ss_descr_t),
+	.config.bNumInterfaces          = 0x01,
+	.config.bConfigurationValue     = 0x01,
+	.config.iConfiguration          = 0x00,
+	.config.bmAttributes            = USB_ATTR_SELF_POWERED | USB_ATTR_BUS_POWERED_RSVD,
+	.config.bMaxPower               = 32 / 8,
+
+	/* Interface descriptor structure */
+	.interface.bLength              = 9,
+	.interface.bDescriptorType      = USB_DESCRIPTOR_INTERFACE,
+	.interface.bInterfaceNumber     = 0,
+	.interface.bAlternateSetting    = 0,
+	.interface.bNumEndpoints        = 2,
+	.interface.bInterfaceClass      = 0x08, // Mass Storage Class.
+	.interface.bInterfaceSubClass   = 0x06, // SCSI Transparent Command Set.
+	.interface.bInterfaceProtocol   = 0x50, // Bulk-Only Transport.
+	.interface.iInterface           = 0x00,
+
+	/* Endpoint descriptor structure EP1 IN */
+	.endpoint_in.bLength            = 7,
+	.endpoint_in.bDescriptorType    = USB_DESCRIPTOR_ENDPOINT,
+	.endpoint_in.bEndpointAddress   = 0x81, // USB_EP_ADDR_BULK_IN.
+	.endpoint_in.bmAttributes       = USB_EP_TYPE_BULK,
+	.endpoint_in.wMaxPacketSize     = 0x400,
+	.endpoint_in.bInterval          = 0x00,
+	.companion_in.bLength           = 6,
+	.companion_in.bDescriptorType   = USB_DESCRIPTOR_SS_EP_COMPANION,
+	.companion_in.bMaxBurst         = 0, // No burst.
+	.companion_in.bmAttributes      = 0,
+	.companion_in.wBytesPerInterval = 0,
+
+	/* Endpoint descriptor structure EP1 OUT */
+	.endpoint_out.bLength            = 7,
+	.endpoint_out.bDescriptorType    = USB_DESCRIPTOR_ENDPOINT,
+	.endpoint_out.bEndpointAddress   = 0x01, // USB_EP_ADDR_BULK_OUT.
+	.endpoint_out.bmAttributes       = USB_EP_TYPE_BULK,
+	.endpoint_out.wMaxPacketSize     = 0x400,
+	.endpoint_out.bInterval          = 0x00,
+	.companion_out.bLength           = 6,
+	.companion_out.bDescriptorType   = USB_DESCRIPTOR_SS_EP_COMPANION,
+	.companion_out.bMaxBurst         = 0, // No burst.
+	.companion_out.bmAttributes      = 0,
+	.companion_out.wBytesPerInterval = 0
 };
 
 static usb_cfg_simple_descr_t usb_other_speed_config_descriptor_ums =
@@ -500,6 +568,8 @@ usb_desc_t usb_gadget_ums_descriptors =
 	.cfg       = &usb_configuration_descriptor_ums,
 	.cfg_other = &usb_other_speed_config_descriptor_ums,
 	.dev_bot   = &usb_device_binary_object_descriptor,
+	.dev_ss    = &usb_device_descriptor_ums_ss,
+	.cfg_ss    = &usb_configuration_descriptor_ums_ss,
 	.vendor    = usb_vendor_string_descriptor_ums,
 	.product   = usb_product_string_descriptor_ums,
 	.serial    = usb_serial_string_descriptor,

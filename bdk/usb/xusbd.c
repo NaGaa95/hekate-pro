@@ -21,6 +21,7 @@
 #include <usb/usbd.h>
 #include <usb/usb_descriptor_types.h>
 #include <usb/usb_t210.h>
+#include <usb/xusb_phy.h>
 
 #include <gfx_utils.h>
 #include <mem/mc.h>
@@ -386,6 +387,14 @@ typedef struct _xusbd_controller_t
 	u32  intr_idle_rate;
 	bool intr_idle_req;
 	bool bulk_reset_req;
+
+	// USB 3.0.
+	bool usb3;           // Link can be SuperSpeed.
+	int  usb3_error;
+	bool usb3_configured;
+	bool usb3_eject_req;
+	bool ctrl_data_out;
+	xusb_link_state_t link_state;
 } xusbd_controller_t;
 
 extern u32 hid_report_descriptor_jc_size;
@@ -413,6 +422,8 @@ xusbd_event_queues_t *xusb_evtq = (xusbd_event_queues_t *)XUSB_RING_ADDR;
 xusbd_controller_t *usbd_xotg;
 xusbd_controller_t usbd_xotg_controller_ctxt;
 
+static bool usb3_enabled = false;
+
 static int _xusb_xhci_mask_wait(u32 reg, u32 mask, u32 val, u32 retries)
 {
 	do
@@ -432,8 +443,6 @@ static void _xusbd_ep_init_event_ring()
 {
 	memset(xusb_evtq->xusb_event_ring_seg0, 0, sizeof(xusb_evtq->xusb_event_ring_seg0));
 	memset(xusb_evtq->xusb_event_ring_seg1, 0, sizeof(xusb_evtq->xusb_event_ring_seg1));
-
-	//! TODO USB3: enable pcie regulators.
 
 	// Set Event Ring Segment 0 Base Address.
 	XUSB_DEV_XHCI(XUSB_DEV_XHCI_ERST0BALO) = (u32)xusb_evtq->xusb_event_ring_seg0;
@@ -474,7 +483,7 @@ static void _xusb_ep_set_type_and_metrics(u32 ep_idx, volatile xusb_ep_ctx_t *ep
 
 		// Set max packet size based on port speed.
 		ep_ctxt->avg_trb_len = 8;
-		ep_ctxt->max_packet_size = 64; //! TODO USB3: max_packet_size = 512.
+		ep_ctxt->max_packet_size = usbd_xotg->port_speed == XUSB_SUPER_SPEED ? 512 : 64;
 		break;
 
 	case USB_EP_BULK_OUT:
@@ -541,6 +550,7 @@ static void _xusb_ep_set_type_and_metrics(u32 ep_idx, volatile xusb_ep_ctx_t *ep
 		if (usbd_xotg->port_speed == XUSB_SUPER_SPEED)
 		{
 			ep_ctxt->max_packet_size = 1024;
+			ep_ctxt->max_burst_size  = 0; // Same as in the companion descriptor.
 
 			//! TODO USB3:
 			// If ISO or INTR EP, set Max Esit Payload size.
@@ -630,6 +640,7 @@ static void _xusb_ep_set_type_and_metrics(u32 ep_idx, volatile xusb_ep_ctx_t *ep
 		if (usbd_xotg->port_speed == XUSB_SUPER_SPEED)
 		{
 			ep_ctxt->max_packet_size = 1024;
+			ep_ctxt->max_burst_size  = 0; // Same as in the companion descriptor.
 
 			//! TODO USB3:
 			// If ISO or INTR EP, set Max Esit Payload size.
@@ -913,10 +924,6 @@ int xusb_device_init()
 	// Set USB2.0 Port 0 to device mode.
 	XUSB_PADCTL(XUSB_PADCTL_USB2_PORT_CAP) = (XUSB_PADCTL(XUSB_PADCTL_USB2_PORT_CAP) & ~PADCTL_USB2_PORT_CAP_PORT_0_CAP_MASK) | PADCTL_USB2_PORT_CAP_PORT_0_CAP_DEV;
 
-	//! TODO USB3
-	// // Set USB3.0 Port 0 cap to device.
-	// XUSB_PADCTL(XUSB_PADCTL_SS_PORT_CAP) = (XUSB_PADCTL(XUSB_PADCTL_SS_PORT_CAP) & ~PADCTL_SS_PORT_CAP_0_PORT1_CAP_MASK) | PADCTL_SS_PORT_CAP_0_PORT1_CAP_DEVICE_ONLY;
-
 	// Set Super Speed Port 0 to USB2 Port 0.
 	XUSB_PADCTL(XUSB_PADCTL_SS_PORT_MAP) &= ~PADCTL_SS_PORT_MAP_PORT0_MASK; // 0: USB2_PORT0
 
@@ -971,15 +978,15 @@ int xusb_device_init()
 	XUSB_DEV_XHCI(XUSB_DEV_XHCI_ECPLO) = (u32)xusb_evtq->xusb_ep_ctxt & 0xFFFFFFF0;
 	XUSB_DEV_XHCI(XUSB_DEV_XHCI_ECPHI) = 0;
 
-	//! TODO USB3:
-	// XUSB_DEV_XHCI(XUSB_DEV_XHCI_PORTHALT) |= DEV_XHCI_PORTHALT_STCHG_INTR_EN;
-
 	return USB_RES_OK;
 }
 
 //! TODO: Power down more stuff.
 static void _xusb_device_power_down()
 {
+	// Power down USB 3.0 PHY if it was used.
+	xusb_phy_disable();
+
 	// Disable clock for XUSB Super-Speed and set source to CLK_M.
 	CLOCK(CLK_RST_CONTROLLER_RST_DEV_W_SET) = BIT(CLK_W_XUSB_SS);
 	CLOCK(CLK_RST_CONTROLLER_CLK_SOURCE_XUSB_SS) &= 0x1FFFFF00;
@@ -1265,9 +1272,13 @@ static int _xusb_handle_transfer_event(const transfer_event_trb_t *trb)
 		{
 		case XUSB_EP_CTRL_IN:
 			if (usbd_xotg->wait_for_event_trb == XUSB_TRB_DATA)
-				return _xusb_issue_status_trb(USB_DIR_OUT);
+				return _xusb_issue_status_trb(usbd_xotg->ctrl_data_out ? USB_DIR_IN : USB_DIR_OUT);
 			else if (usbd_xotg->wait_for_event_trb == XUSB_TRB_STATUS)
 			{
+				// Host got the reply, so the link can be closed.
+				if (usbd_xotg->usb3_eject_req)
+					usbd_xotg->link_state = XUSB_LINK_EJECTED;
+
 				switch (usbd_xotg->device_state)
 				{
 				case XUSB_ADDRESSED_STS_WAIT:
@@ -1275,6 +1286,7 @@ static int _xusb_handle_transfer_event(const transfer_event_trb_t *trb)
 					break;
 				case XUSB_CONFIGURED_STS_WAIT:
 					usbd_xotg->device_state = XUSB_CONFIGURED;
+					usbd_xotg->usb3_configured = usbd_xotg->port_speed == XUSB_SUPER_SPEED;
 					break;
 				case XUSB_LUN_CONFIGURED_STS_WAIT:
 					usbd_xotg->device_state = XUSB_LUN_CONFIGURED;
@@ -1329,6 +1341,27 @@ static int _xusb_handle_transfer_event(const transfer_event_trb_t *trb)
 	}
 }
 
+static void _xusb_usb3_connect()
+{
+	usbd_xotg->port_speed = (XUSB_DEV_XHCI(XUSB_DEV_XHCI_PORTSC) & XHCI_PORTSC_PS) >> 10;
+
+	// Do not use the U1/U2 link power states.
+	XUSB_DEV_XHCI(XUSB_DEV_XHCI_PORTPM) &= ~(XHCI_PORTPM_U1TIMEOUT_MASK | XHCI_PORTPM_U2TIMEOUT_MASK);
+
+	// Restart control EP. Its packet size depends on the negotiated speed.
+	memset(xusb_evtq->xusb_cntrl_event_queue, 0, sizeof(xusb_evtq->xusb_cntrl_event_queue));
+	_xusb_ep_init_context(XUSB_EP_CTRL_IN);
+	bpmp_mmu_maintenance(BPMP_MMU_MAINT_CLEAN_WAY, false);
+
+	XUSB_DEV_XHCI(XUSB_DEV_XHCI_EP_RELOAD) = BIT(XUSB_EP_CTRL_IN);
+	_xusb_xhci_mask_wait(XUSB_DEV_XHCI_EP_RELOAD, BIT(XUSB_EP_CTRL_IN), 0, 1000);
+	XUSB_DEV_XHCI(XUSB_DEV_XHCI_EP_PAUSE) &= ~BIT(XUSB_EP_CTRL_IN);
+	XUSB_DEV_XHCI(XUSB_DEV_XHCI_EP_HALT)  &= ~BIT(XUSB_EP_CTRL_IN);
+
+	usbd_xotg->wait_for_event_trb = XUSB_TRB_SETUP;
+	usbd_xotg->device_state       = XUSB_DEFAULT;
+}
+
 /*
  * Other XUSB impl:
  * CBT: PR,  PRC,      WPR,       WRC, CSC, REQ, PLC, CEC.
@@ -1358,6 +1391,9 @@ static int _xusb_handle_port_change()
 		status &= ~clear_mask;
 		status |= XHCI_PORTSC_PRC;
 		XUSB_DEV_XHCI(XUSB_DEV_XHCI_PORTSC) = status;
+
+		if (usbd_xotg->usb3 && !(status & XHCI_PORTSC_PR))
+			_xusb_usb3_connect();
 	}
 
 	// Warm Port Reset (WPR).
@@ -1378,6 +1414,9 @@ static int _xusb_handle_port_change()
 		status &= ~clear_mask;
 		status |= XHCI_PORTSC_WRC;
 		XUSB_DEV_XHCI(XUSB_DEV_XHCI_PORTSC) = status;
+
+		if (usbd_xotg->usb3 && !(status & XHCI_PORTSC_WPR))
+			_xusb_usb3_connect();
 	}
 
 	// Reread port status to handle more changes.
@@ -1392,6 +1431,10 @@ static int _xusb_handle_port_change()
 		// XHCI_PORTSC_CCS 0: device_state = XUSB_DISCONNECTED
 		// Always do XHCI_PORTSC_CSC bit clear.
 
+		// On USB 2.0 the port goes to sleep instead, if the host is gone.
+		if (usbd_xotg->usb3_configured && !(status & XHCI_PORTSC_CCS))
+			usbd_xotg->link_state = XUSB_LINK_DISCONNECTED;
+
 		// Set port speed.
 		usbd_xotg->port_speed = (status & XHCI_PORTSC_PS) >> 10;
 
@@ -1401,13 +1444,15 @@ static int _xusb_handle_port_change()
 			volatile xusb_ep_ctx_t *ep_ctxt = &xusb_evtq->xusb_ep_ctxt[XUSB_EP_CTRL_IN];
 			ep_ctxt->avg_trb_len = 8;
 			ep_ctxt->max_packet_size = 64;
-			//! TODO: If super speed is supported, ep context reload, unpause and unhalt must happen.
 		}
 
 		// Clear CSC bit.
 		status &= ~clear_mask;
 		status |= XHCI_PORTSC_CSC;
 		XUSB_DEV_XHCI(XUSB_DEV_XHCI_PORTSC) = status;
+
+		if (usbd_xotg->usb3 && (status & XHCI_PORTSC_CCS))
+			_xusb_usb3_connect();
 	}
 
 	// Handle Config Request (STCHG_REQ).
@@ -1446,7 +1491,8 @@ static int _xusb_handle_port_change()
 		status |= XHCI_PORTSC_CEC;
 		XUSB_DEV_XHCI(XUSB_DEV_XHCI_PORTSC) = status;
 
-		return XUSB_ERROR_PORT_CFG;
+		// On USB 3.0 the host retries or falls back to USB 2.0.
+		return usbd_xotg->usb3 ? USB_RES_OK : XUSB_ERROR_PORT_CFG;
 	}
 
 	return USB_RES_OK;
@@ -1522,10 +1568,11 @@ static int _xusb_handle_get_descriptor(const usb_ctrl_setup_t *ctrl_setup)
 	u8 descriptor_type = ctrl_setup->wValue >> 8;
 	u8 descriptor_subtype = ctrl_setup->wValue & 0xFF;
 
+	const bool usb3_link = usbd_xotg->port_speed == XUSB_SUPER_SPEED && usbd_xotg->desc->dev_ss;
+
 	switch (descriptor_type)
 	{
 	case USB_DESCRIPTOR_DEVICE:
-		//! TODO USB3: Provide a super speed descriptor.
 /*
 		u32 soc_rev = APB_MISC(APB_MISC_GP_HIDREV);
 		usb_device_descriptor.idProduct  = (soc_rev >> 8)  & 0xFF; // chip_id.
@@ -1533,11 +1580,16 @@ static int _xusb_handle_get_descriptor(const usb_ctrl_setup_t *ctrl_setup)
 		usb_device_descriptor.bcdDevice  = (soc_rev >> 16) & 0xF; // MINORREV.
 		usb_device_descriptor.bcdDevice |= ((soc_rev >> 4) & 0xF) << 8; // MAJORREV.
 */
-		desc = usbd_xotg->desc->dev;
+		desc = usb3_link ? usbd_xotg->desc->dev_ss : usbd_xotg->desc->dev;
 		size = usbd_xotg->desc->dev->bLength;
 		break;
 	case USB_DESCRIPTOR_CONFIGURATION:
-		//! TODO USB3: Provide a super speed descriptor.
+		if (usb3_link)
+		{
+			desc = usbd_xotg->desc->cfg_ss;
+			size = usbd_xotg->desc->cfg_ss->config.wTotalLength;
+			break;
+		}
 		if (usbd_xotg->gadget == USB_GADGET_UMS)
 		{
 			if (usbd_xotg->port_speed == XUSB_HIGH_SPEED) // High speed. 512 bytes.
@@ -1600,7 +1652,7 @@ static int _xusb_handle_get_descriptor(const usb_ctrl_setup_t *ctrl_setup)
 		}
 		break;
 	case USB_DESCRIPTOR_DEVICE_QUALIFIER:
-		if (!usbd_xotg->desc->dev_qual)
+		if (!usbd_xotg->desc->dev_qual || usb3_link)
 		{
 			xusb_set_ep_stall(XUSB_EP_CTRL_IN, USB_EP_CFG_STALL);
 			return USB_RES_OK;
@@ -1610,7 +1662,7 @@ static int _xusb_handle_get_descriptor(const usb_ctrl_setup_t *ctrl_setup)
 		size = usbd_xotg->desc->dev_qual->bLength;
 		break;
 	case USB_DESCRIPTOR_OTHER_SPEED_CONFIGURATION:
-		if (!usbd_xotg->desc->cfg_other)
+		if (!usbd_xotg->desc->cfg_other || usb3_link)
 		{
 			xusb_set_ep_stall(XUSB_EP_CTRL_IN, USB_EP_CFG_STALL);
 			return USB_RES_OK;
@@ -1629,6 +1681,9 @@ static int _xusb_handle_get_descriptor(const usb_ctrl_setup_t *ctrl_setup)
 		size = usbd_xotg->desc->cfg_other->config.wTotalLength;
 		break;
 	case USB_DESCRIPTOR_DEVICE_BINARY_OBJECT:
+		usbd_xotg->desc->dev_bot->wSpeedsSupported = usbd_xotg->usb3 ? 0xE   : 0x6; // FS | HS | SS.
+		usbd_xotg->desc->dev_bot->bU1DevExitLat    = usbd_xotg->usb3 ? 0xA   : 0;   // Max: 10us.
+		usbd_xotg->desc->dev_bot->wU2DevExitLat    = usbd_xotg->usb3 ? 0x7FF : 0;   // Max: 2047us.
 		desc = usbd_xotg->desc->dev_bot;
 		size = usbd_xotg->desc->dev_bot->wTotalLength;
 		break;
@@ -1662,7 +1717,8 @@ static void _xusb_handle_set_request_configuration(const usb_ctrl_setup_t *ctrl_
 	// Remove configuration.
 	if (!usbd_xotg->config_num)
 	{
-		//! TODO: Signal that to userspace.
+		// On USB 3.0 the port doesn't go to sleep after that.
+		usbd_xotg->usb3_eject_req = usbd_xotg->usb3_configured;
 		_xusb_disable_ep1();
 
 		_xusb_issue_status_trb(USB_DIR_IN);
@@ -1680,6 +1736,32 @@ static void _xusb_handle_set_request_configuration(const usb_ctrl_setup_t *ctrl_
 
 	_xusb_issue_status_trb(USB_DIR_IN);
 	usbd_xotg->device_state = XUSB_CONFIGURED_STS_WAIT;
+}
+
+static int _xusb_handle_set_request_usb3(const usb_ctrl_setup_t *ctrl_setup)
+{
+	switch (ctrl_setup->bRequest)
+	{
+	case USB_REQUEST_SET_SEL: // U1/U2 are not used, but the latencies must be received.
+		if (ctrl_setup->wLength != 6)
+			break;
+
+		usbd_xotg->ctrl_data_out = true;
+		return _xusb_issue_data_trb((u8 *)USB_EP_CONTROL_BUF_ADDR, 6, USB_DIR_OUT);
+
+	case USB_REQUEST_SET_ISOCH_DELAY:
+		return _xusb_issue_status_trb(USB_DIR_IN);
+
+	case USB_REQUEST_CLEAR_FEATURE:
+	case USB_REQUEST_SET_FEATURE:
+		if (ctrl_setup->wValue != USB_FEATURE_U1_ENABLE && ctrl_setup->wValue != USB_FEATURE_U2_ENABLE)
+			break;
+
+		return _xusb_issue_status_trb(USB_DIR_IN);
+	}
+
+	xusb_set_ep_stall(XUSB_EP_CTRL_IN, USB_EP_CFG_STALL);
+	return USB_RES_OK;
 }
 
 static int _xusbd_handle_ep0_control_transfer(usb_ctrl_setup_t *ctrl_setup)
@@ -1702,6 +1784,9 @@ static int _xusbd_handle_ep0_control_transfer(usb_ctrl_setup_t *ctrl_setup)
 
 	//gfx_printf("ctrl: %02X %02X %04X %04X %04X\n", _bmRequestType, _bRequest, _wValue, _wIndex, _wLength);
 
+	usbd_xotg->ctrl_data_out  = false;
+	usbd_xotg->usb3_eject_req = false;
+
 	// Unhalt EP0 IN.
 	XUSB_DEV_XHCI(XUSB_DEV_XHCI_EP_HALT) &= ~XHCI_EP_HALT_DCI_EP0_IN;
 	u32 res = _xusb_xhci_mask_wait(XUSB_DEV_XHCI_EP_HALT, XHCI_EP_HALT_DCI_EP0_IN, 0, 1000);
@@ -1715,6 +1800,8 @@ static int _xusbd_handle_ep0_control_transfer(usb_ctrl_setup_t *ctrl_setup)
 			_xusb_handle_set_request_dev_address(ctrl_setup);
 		else if (_bRequest == USB_REQUEST_SET_CONFIGURATION)
 			_xusb_handle_set_request_configuration(ctrl_setup);
+		else if (usbd_xotg->port_speed == XUSB_SUPER_SPEED)
+			return _xusb_handle_set_request_usb3(ctrl_setup);
 		return USB_RES_OK; // What about others.
 
 	case (USB_SETUP_HOST_TO_DEVICE | USB_SETUP_TYPE_STANDARD | USB_SETUP_RECIPIENT_INTERFACE): // 0x01.
@@ -1896,6 +1983,10 @@ static int _xusb_ep_operation(u32 tries)
 	volatile event_trb_t *event_trb;
 	setup_event_trb_t *setup_event_trb;
 
+	// Do not wait for a host that is gone.
+	if (usbd_xotg->link_state != XUSB_LINK_OK)
+		return USB2_ERROR_XFER_EP_DISABLED;
+
 	// Wait for an interrupt event.
 	int res = _xusb_xhci_mask_wait(XUSB_DEV_XHCI_ST, XHCI_ST_IP, XHCI_ST_IP, tries);
 	if (res)
@@ -1958,6 +2049,22 @@ static int _xusb_ep_operation(u32 tries)
 	return res;
 }
 
+static void _xusb_usb3_init()
+{
+	// Set link timings. The default ones are too short or out of spec.
+	XUSB_DEV_XHCI(XUSB_DEV_XHCI_SSPX_CORE_PADCTL4) = (XUSB_DEV_XHCI(XUSB_DEV_XHCI_SSPX_CORE_PADCTL4) & ~0xFFFFF) | 0x5DC0; // U3 exit.
+	XUSB_DEV_XHCI(XUSB_DEV_XHCI_SSPX_CORE_CNT0)    = (XUSB_DEV_XHCI(XUSB_DEV_XHCI_SSPX_CORE_CNT0)    & ~0xFF)    | 0xA;    // Ping LFPS burst.
+	XUSB_DEV_XHCI(XUSB_DEV_XHCI_SSPX_CORE_CNT30)   = (XUSB_DEV_XHCI(XUSB_DEV_XHCI_SSPX_CORE_CNT30)   & ~0xFFFFF) | 0x978;  // Port configuration.
+	XUSB_DEV_XHCI(XUSB_DEV_XHCI_SSPX_CORE_CNT32)   = (XUSB_DEV_XHCI(XUSB_DEV_XHCI_SSPX_CORE_CNT32)   & ~0xFF)    | 0xB0;   // Polling LFPS burst: 1.45us.
+	XUSB_DEV_XHCI(XUSB_DEV_XHCI_CFG_DEV_SSPI_XFER) = 0xF000; // Transaction timeout: 512us.
+
+	// Keep trying to connect at SuperSpeed on faulty hubs.
+	XUSB_DEV_XHCI(XUSB_DEV_XHCI_CFG_DEV_FE) |= XHCI_CFG_DEV_FE_INFINITE_SS_RETRY;
+
+	// Enable config request interrupts.
+	XUSB_DEV_XHCI(XUSB_DEV_XHCI_PORTHALT) |= XHCI_PORTHALT_STCHG_INTR_EN;
+}
+
 int xusb_device_enumerate(usb_gadget_type gadget)
 {
 	switch (gadget)
@@ -1975,6 +2082,13 @@ int xusb_device_enumerate(usb_gadget_type gadget)
 
 	usbd_xotg->gadget = gadget;
 
+	// Enable USB 3.0 PHY. If that fails, USB 2.0 is used.
+	if (usb3_enabled && usbd_xotg->desc->dev_ss)
+	{
+		usbd_xotg->usb3_error = xusb_phy_enable();
+		usbd_xotg->usb3       = !usbd_xotg->usb3_error;
+	}
+
 	/*
 	 * Set interrupt moderation to 0us.
 	 * This is important because default value creates a 4.62ms latency.
@@ -1984,7 +2098,10 @@ int xusb_device_enumerate(usb_gadget_type gadget)
 
 	// Disable Wake events.
 	XUSB_PADCTL(XUSB_PADCTL_ELPG_PROGRAM_0) = 0;
-	XUSB_PADCTL(XUSB_PADCTL_ELPG_PROGRAM_1) = 0;
+	if (!usbd_xotg->usb3)
+		XUSB_PADCTL(XUSB_PADCTL_ELPG_PROGRAM_1) = 0;
+	else
+		_xusb_usb3_init();
 
 	// Enable overrides for VBUS and ID.
 	XUSB_PADCTL(XUSB_PADCTL_USB2_VBUS_ID) = (XUSB_PADCTL(XUSB_PADCTL_USB2_VBUS_ID) & ~(PADCTL_USB2_VBUS_ID_VBUS_OVR_MASK | PADCTL_USB2_VBUS_ID_SRC_MASK)) |
@@ -2000,6 +2117,13 @@ int xusb_device_enumerate(usb_gadget_type gadget)
 	XUSB_DEV_XHCI(XUSB_DEV_XHCI_CFG_DEV_FE) = (XUSB_DEV_XHCI(XUSB_DEV_XHCI_CFG_DEV_FE) & ~XHCI_CFG_DEV_FE_PORTREGSEL_MASK) | XHCI_CFG_DEV_FE_PORTREGSEL_HSFS;
 
 	XUSB_DEV_XHCI(XUSB_DEV_XHCI_PORTSC)     = (XUSB_DEV_XHCI(XUSB_DEV_XHCI_PORTSC) & ~XHCI_PORTSC_PLS_MASK) | XHCI_PORTSC_LWS | XHCI_PORTSC_PLS_RXDETECT;
+
+	// Do the same for Super Speed.
+	if (usbd_xotg->usb3)
+	{
+		XUSB_DEV_XHCI(XUSB_DEV_XHCI_CFG_DEV_FE) = (XUSB_DEV_XHCI(XUSB_DEV_XHCI_CFG_DEV_FE) & ~XHCI_CFG_DEV_FE_PORTREGSEL_MASK) | XHCI_CFG_DEV_FE_PORTREGSEL_SS;
+		XUSB_DEV_XHCI(XUSB_DEV_XHCI_PORTSC)     = (XUSB_DEV_XHCI(XUSB_DEV_XHCI_PORTSC) & ~XHCI_PORTSC_PLS_MASK) | XHCI_PORTSC_LWS | XHCI_PORTSC_PLS_RXDETECT;
+	}
 	XUSB_DEV_XHCI(XUSB_DEV_XHCI_CFG_DEV_FE) &= ~XHCI_CFG_DEV_FE_PORTREGSEL_MASK;
 
 	// Enable VBUS and set ID to Float.
@@ -2031,6 +2155,14 @@ void xusb_end(bool reset_ep, bool only_controller)
 {
 	// Disable endpoints and stop device mode operation.
 	_xusb_disable_ep1();
+
+	// Disconnect while the PHY is powered. Otherwise a USB 3.0 host keeps the device.
+	if (usbd_xotg->usb3)
+	{
+		XUSB_DEV_XHCI(XUSB_DEV_XHCI_CTRL) &= ~XHCI_CTRL_ENABLE;
+		XUSB_PADCTL(XUSB_PADCTL_USB2_VBUS_ID) &= ~PADCTL_USB2_VBUS_ID_VBUS_ON;
+		msleep(100);
+	}
 
 	// Disable device mode.
 	XUSB_DEV_XHCI(XUSB_DEV_XHCI_CTRL) = 0;
@@ -2201,7 +2333,7 @@ bool xusb_device_class_send_max_lun(u8 max_lun)
 	while (usbd_xotg->device_state != XUSB_LUN_CONFIGURED)
 	{
 		_xusb_ep_operation(USB_XFER_SYNCED_CLASS);
-		if (timer < get_tmr_ms() || btn_read_vol() == (BTN_VOL_UP | BTN_VOL_DOWN))
+		if (timer < get_tmr_ms() || btn_read_vol() == (BTN_VOL_UP | BTN_VOL_DOWN) || usbd_xotg->link_state != XUSB_LINK_OK)
 			return true;
 	}
 
@@ -2230,6 +2362,26 @@ bool xusb_device_class_send_hid_report(void *rpt_buffer, u32 rpt_size)
 	usbd_xotg->device_state = XUSB_CONFIGURED;
 
 	return false;
+}
+
+void xusb_device_set_usb3(bool enable)
+{
+	usb3_enabled = enable;
+}
+
+bool xusb_device_get_usb3_active()
+{
+	return usbd_xotg->port_speed == XUSB_SUPER_SPEED;
+}
+
+int xusb_device_get_usb3_error()
+{
+	return usbd_xotg->usb3_error;
+}
+
+xusb_link_state_t xusb_device_get_usb3_link_state()
+{
+	return usbd_xotg->link_state;
 }
 
 void xusb_device_get_ops(usb_ops_t *ops)

@@ -277,6 +277,7 @@ static lv_res_t _create_mbox_ums(usb_ctxt_t *usbs, const char *name)
 	// Dim backlight.
 	display_backlight_brightness(20, 1000);
 
+	usbs->usb3 = n_cfg.ums_usb3;
 	usb_device_gadget_ums(usbs);
 
 	// Restore backlight.
@@ -689,6 +690,18 @@ void nyx_run_ums(void *param)
 	}
 }
 
+static lv_res_t _ums_usb3_toggle(lv_obj_t *btn)
+{
+	nyx_generic_onoff_toggle(btn);
+
+	n_cfg.ums_usb3 = lv_btn_get_state(btn) & LV_BTN_STATE_TGL_REL ? 1 : 0;
+
+	// Save it, as it's only shown here.
+	create_nyx_config_entry(true);
+
+	return LV_RES_OK;
+}
+
 static lv_res_t _emmc_read_only_toggle(lv_obj_t *btn)
 {
 	nyx_generic_onoff_toggle(btn);
@@ -865,6 +878,23 @@ static lv_res_t _create_window_usb_tools(lv_obj_t *parent)
 
 	lv_obj_set_style(label_txt4, &hint_small_style);
 	lv_obj_align(label_txt4, btn3, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3);
+
+	// Create USB 3 button.
+	lv_obj_t *btn_usb3 = lv_btn_create(h2, NULL);
+	nyx_create_onoff_button(lv_theme_get_current(), h2, btn_usb3, SYMBOL_USB" USB 3", _ums_usb3_toggle, false);
+	lv_obj_align(btn_usb3, label_txt4, LV_ALIGN_OUT_BOTTOM_LEFT, -(LV_DPI / 4), LV_DPI / 2);
+	if (n_cfg.ums_usb3)
+		lv_btn_set_state(btn_usb3, LV_BTN_STATE_TGL_REL);
+	nyx_generic_onoff_toggle(btn_usb3);
+
+	label_txt4 = lv_label_create(h2, NULL);
+	lv_label_set_recolor(label_txt4, true);
+	lv_label_set_static_text(label_txt4,
+		"Faster USB Mass Storage, if the cable and\n"
+		"port support it. Otherwise USB 2 is used.\n"
+		"#FF8000 Experimental!# Turn it off if it fails.");
+	lv_obj_set_style(label_txt4, &hint_small_style);
+	lv_obj_align(label_txt4, btn_usb3, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, LV_DPI / 10);
 /*
 	// Create Touchpad button.
 	lv_obj_t *btn4 = lv_btn_create(h2, btn1);

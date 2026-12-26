@@ -196,6 +196,7 @@ Use `Nyx Settings` in Nyx to edit the following configuration:
 | verification=1     | 0: Disable Backup/Restore verification, 1: Sparse (block based, fast and mostly reliable), 2: Full (sha256 based, slow and 100% reliable), 3: Full with hashes (also saves them as `.sha256sums` files). If a backup has them, it is checked before it is restored. |
 | ------------------ | ----- *The following can be edited via nyx.ini only* ----- |
 | umsemmcrw=0        | 1: eMMC/emuMMC UMS will be mounted as writable by default. |
+| umsusb3=0          | 1: Use USB 3 for USB Mass Storage if the host supports it. Experimental. Can also be changed in `USB Tools`. |
 | jcdisable=0        | 1: Disables Joycon driver completely.                      |
 | jcforceright=0     | 1: Forces right joycon to be used as main mouse control.   |
 | bpmpclock=1        | 0: Auto, 1: 589 MHz, 2: 576 MHz, 3: 563 MHz, 4: 544 MHz, 5: 408 MHz. Use 2 to 5 if Nyx hangs or some functions like UMS/Backup Verification fail. |

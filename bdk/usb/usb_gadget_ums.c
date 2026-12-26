@@ -1845,12 +1845,13 @@ int usb_device_gadget_ums(usb_ctxt_t *usbs)
 	int res = 0;
 	usbd_gadget_ums_t ums = {0};
 
-	// Get USB Controller ops.
-	if (hw_get_chip_id() == GP_HIDREV_MAJOR_T210)
+	// Get USB Controller ops. Only XUSB supports USB 3.0.
+	if (hw_get_chip_id() == GP_HIDREV_MAJOR_T210 && !usbs->usb3)
 		usb_device_get_ops(&usb_ops);
 	else
 	{
 		ums.xusb = true;
+		xusb_device_set_usb3(usbs->usb3);
 		xusb_device_get_ops(&usb_ops);
 	}
 
@@ -1932,7 +1933,18 @@ int usb_device_gadget_ums(usb_ctxt_t *usbs)
 	if (usb_ops.usb_device_class_send_max_lun(0)) // One device for now.
 		goto usb_enum_error;
 
-	ums.set_text(ums.label, "#C7EA46 Status:# Started UMS");
+	if (!usbs->usb3)
+		ums.set_text(ums.label, "#C7EA46 Status:# Started UMS");
+	else if (xusb_device_get_usb3_active())
+		ums.set_text(ums.label, "#C7EA46 Status:# Started UMS (USB 3)");
+	else if (!xusb_device_get_usb3_error())
+		ums.set_text(ums.label, "#C7EA46 Status:# Started UMS (USB 2)");
+	else
+	{
+		char txt_buf[128];
+		s_printf(txt_buf, "#C7EA46 Status:# Started UMS (USB 2, #FF8000 USB 3 error %d#)", xusb_device_get_usb3_error());
+		ums.set_text(ums.label, txt_buf);
+	}
 
 	// If partition sectors are not set get them from hardware.
 	if (!ums.lun.num_sectors)
@@ -1949,6 +1961,14 @@ int usb_device_gadget_ums(usb_ctxt_t *usbs)
 	{
 		// Do DRAM training and update system tasks.
 		_system_maintainance(&ums);
+
+		// Check if the host is gone. Only USB 3.0 reports it.
+		if (usbs->usb3 && xusb_device_get_usb3_link_state() != XUSB_LINK_OK)
+		{
+			if (xusb_device_get_usb3_link_state() == XUSB_LINK_EJECTED)
+				ums.lun.prevent_medium_removal = 0;
+			break;
+		}
 
 		// Check for force unmount button combo.
 		if (btn_read_vol() == (BTN_VOL_UP | BTN_VOL_DOWN))

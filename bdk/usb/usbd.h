@@ -119,7 +119,8 @@ typedef enum {
 	USB_REQUEST_GET_INTERFACE     = 10,
 	USB_REQUEST_SET_INTERFACE     = 11,
 	USB_REQUEST_SYNCH_FRAME       = 12,
-	USB_REQUEST_SET_SEL           = 13,
+	USB_REQUEST_SET_SEL           = 48,
+	USB_REQUEST_SET_ISOCH_DELAY   = 49,
 
 	USB_REQUEST_GET_MS_DESCRIPTOR = 0x99,
 
@@ -134,6 +135,8 @@ typedef enum {
 	USB_FEATURE_ENDPOINT_HALT        = 0,
 	USB_FEATURE_DEVICE_REMOTE_WAKEUP = 1,
 	USB_FEATURE_TEST_MODE            = 2,
+	USB_FEATURE_U1_ENABLE            = 48,
+	USB_FEATURE_U2_ENABLE            = 49,
 } usb_get_status_req_t;
 
 typedef enum _usb_error_t
@@ -157,6 +160,13 @@ typedef enum _usb_error_t
 	XUSB_ERROR_XFER_DIR             = 52,
 	XUSB_ERROR_PORT_CFG             = 54
 } usb_error_t;
+
+typedef enum _xusb_link_state_t
+{
+	XUSB_LINK_OK           = 0,
+	XUSB_LINK_DISCONNECTED = 1, // Cable or host is gone.
+	XUSB_LINK_EJECTED      = 2  // Host doesn't use the device anymore.
+} xusb_link_state_t;
 
 typedef struct _usb_ctrl_setup_t
 {
@@ -199,6 +209,7 @@ typedef struct _usb_ctxt_t
 	u32 ro;
 	bool emu_gpp;          // The partition is an emulated one, inside of eMMC GPP.
 	file_storage_t *files; // Use these files instead of a drive.
+	bool usb3;             // Try USB 3.0 first.
 
 	// HID.
 	u32 idle;
@@ -211,6 +222,10 @@ typedef struct _usb_ctxt_t
 
 void usb_device_get_ops(usb_ops_t *ops);
 void xusb_device_get_ops(usb_ops_t *ops);
+void xusb_device_set_usb3(bool enable);
+bool xusb_device_get_usb3_active();
+int  xusb_device_get_usb3_error();
+xusb_link_state_t xusb_device_get_usb3_link_state();
 
 int  usb_device_gadget_ums(usb_ctxt_t *usbs);
 int  usb_device_gadget_hid(usb_ctxt_t *usbs);

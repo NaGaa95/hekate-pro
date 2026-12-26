@@ -34,7 +34,8 @@ typedef enum {
 	USB_DESCRIPTOR_DEVICE_BINARY_OBJECT      = 15,
 	USB_DESCRIPTOR_DEVICE_BINARY_OBJECT_CAP  = 16,
 	USB_DESCRIPTOR_HID                       = 33,
-	USB_DESCRIPTOR_HID_REPORT                = 34
+	USB_DESCRIPTOR_HID_REPORT                = 34,
+	USB_DESCRIPTOR_SS_EP_COMPANION           = 48
 } usb_desc_type_t;
 
 typedef enum {
@@ -146,6 +147,26 @@ typedef struct _usb_cfg_simple_descr_t
 	usb_ep_descr_t    endpoint[2];
 } __attribute__((packed)) usb_cfg_simple_descr_t;
 
+/* SuperSpeed Endpoint Companion descriptor structure */
+typedef struct _usb_ss_ep_comp_descr_t
+{
+	u8  bLength;           // Length of this descriptor.
+	u8  bDescriptorType;   // SuperSpeed Endpoint Companion descriptor type (USB_DESCRIPTOR_SS_EP_COMPANION).
+	u8  bMaxBurst;         // Maximum number of packets in a burst, minus 1.
+	u8  bmAttributes;      // Bulk: Maximum number of streams.
+	u16 wBytesPerInterval; // Only for periodic endpoints.
+} __attribute__((packed)) usb_ss_ep_comp_descr_t;
+
+typedef struct _usb_cfg_ss_descr_t
+{
+	usb_cfg_descr_t        config;
+	usb_inter_descr_t      interface;
+	usb_ep_descr_t         endpoint_in;
+	usb_ss_ep_comp_descr_t companion_in;
+	usb_ep_descr_t         endpoint_out;
+	usb_ss_ep_comp_descr_t companion_out;
+} __attribute__((packed)) usb_cfg_ss_descr_t;
+
 typedef struct _usb_cfg_hid_descr_t
 {
 	usb_cfg_descr_t   config;
@@ -226,6 +247,8 @@ typedef struct _usb_desc_t
 	usb_cfg_simple_descr_t *cfg;
 	usb_cfg_simple_descr_t *cfg_other;
 	usb_dev_bot_t *dev_bot;
+	usb_dev_descr_t *dev_ss;
+	usb_cfg_ss_descr_t *cfg_ss;
 	u8 *vendor;
 	u8 *product;
 	u8 *serial;
