@@ -81,6 +81,7 @@ void nyx_window_toggle_buttons(lv_obj_t *win, bool disable);
 lv_obj_t *nyx_create_standard_window(const char *win_title, lv_action_t close_action);
 void nyx_create_onoff_button(lv_theme_t *th, lv_obj_t *parent, lv_obj_t *btn, const char *btn_name, lv_action_t action, bool transparent);
 lv_res_t nyx_generic_onoff_toggle(lv_obj_t *btn);
+const char *gui_get_temp_color(int temp, bool battery);
 void manual_system_maintenance(bool refresh);
 void nyx_load_and_run();
 

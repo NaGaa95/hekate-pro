@@ -1378,6 +1378,22 @@ static void _create_tab_about(lv_theme_t * th, lv_obj_t * parent)
 	lv_label_set_text(lbl_ver, version);
 }
 
+const char *gui_get_temp_color(int temp, bool battery)
+{
+	// Limits in 0.1 oC, for normal, warm, hot and critical.
+	static const int limits_soc[]  = { 300, 500, 650, 800 };
+	static const int limits_batt[] = { 100, 400, 450, 500 };
+	static const char *const colors[] = { "00DDFF", "96FF00", "FFDD00", "FF8000", "FF3C28" };
+
+	const int *limits = battery ? limits_batt : limits_soc;
+
+	u32 idx = 0;
+	while (idx < ARRAY_SIZE(limits_soc) && temp >= limits[idx])
+		idx++;
+
+	return colors[idx];
+}
+
 static void _update_status_bar(void *params)
 {
 	static char *label = NULL;
@@ -1405,10 +1421,16 @@ static void _update_status_bar(void *params)
 		label = (char *)malloc(512);
 
 	// Set time and SoC temperature.
-	s_printf(label, "%02d:%02d "SYMBOL_DOT" "SYMBOL_TEMPERATURE" %02d.%d",
-		time.hour, time.min, soc_temp_dec, (soc_temp & 0xFF) / 10);
+	const char *temp_color = gui_get_temp_color(soc_temp_dec * 10, false);
+	s_printf(label, "%02d:%02d "SYMBOL_DOT" #%s "SYMBOL_TEMPERATURE" %02d.%d#",
+		time.hour, time.min, temp_color, soc_temp_dec, (soc_temp & 0xFF) / 10);
 
 	lv_label_set_text(status_bar.time_temp, label);
+
+	s_printf(label, " #%s "SYMBOL_DOT"#", temp_color);
+	lv_label_set_text(status_bar.temp_symbol, label);
+	s_printf(label, "#%s C#", temp_color);
+	lv_label_set_text(status_bar.temp_degrees, label);
 
 	lv_obj_realign(status_bar.temp_symbol);
 	lv_obj_realign(status_bar.temp_degrees);
@@ -2210,16 +2232,19 @@ static void _create_status_bar(lv_theme_t * th)
 
 	// Time, temperature.
 	lv_obj_t *lbl_time_temp = lv_label_create(status_bar_bg, NULL);
+	lv_label_set_recolor(lbl_time_temp, true);
 	lv_label_set_text(lbl_time_temp, "00:00 "SYMBOL_DOT" "SYMBOL_TEMPERATURE" 00.0");
 	lv_obj_align(lbl_time_temp, lbl_left, LV_ALIGN_OUT_RIGHT_MID, 0, 0);
 	status_bar.time_temp = lbl_time_temp;
 
 	lbl_left = lv_label_create(status_bar_bg, NULL);
+	lv_label_set_recolor(lbl_left, true);
 	lv_label_set_text(lbl_left, " "SYMBOL_DOT);
 	lv_obj_align(lbl_left, lbl_time_temp, LV_ALIGN_OUT_RIGHT_MID, 0, -LV_DPI / 14);
 	status_bar.temp_symbol = lbl_left;
 
 	lv_obj_t *lbl_degrees = lv_label_create(status_bar_bg, NULL);
+	lv_label_set_recolor(lbl_degrees, true);
 	lv_label_set_text(lbl_degrees, "C");
 	lv_obj_align(lbl_degrees, lbl_left, LV_ALIGN_OUT_RIGHT_MID, LV_DPI / 50, LV_DPI / 14);
 	status_bar.temp_degrees = lbl_degrees;
